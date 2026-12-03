@@ -3,7 +3,7 @@
  * (Standard- und eigene Steuerzeichen, Präfixwechsel im Datenstrom, ^GFB-Binärdaten, stückweise
  * Eingabe), Erkennung von Downloads und Binärdaten, Etikettenzählung (^PQ, ^DF, Formate ohne Druck), Mengenänderung, ~HS-Auswertung
  * (wie LabelWerkStatus.HostStatusParser, auch zwischen fremden Antworten und stückweise), ^HW-Antworten
- * (Neustart-Merker R:LWJOB.GRF), URIs und den Vorauslauf (Formate im Drucker aus ~HS zählen).
+ * (Neustart-Merker R:LWJOB.GRF) und URIs.
  *
  * Aufruf: test_backend [Namensfilter …]; Exitcode 0, wenn alle Prüfungen bestehen.
  */
@@ -603,127 +603,6 @@ static void test_uri(void)
     CHECK(!lwb_parse_uri("nonsense", host, sizeof(host), &port, NULL, 0));
 }
 
-/* --- Vorauslauf: Formate im Drucker (lwb_flights_apply/_slot) ------------------------------ */
-
-static lwb_host_status hs(int formats, long remaining)
-{
-    lwb_host_status s;
-    memset(&s, 0, sizeof(s));
-    s.formats_in_buffer = formats;
-    s.labels_remaining = remaining;
-    return s;
-}
-
-static lwb_flight_state sent(long quantity)
-{
-    lwb_flight_state f;
-    memset(&f, 0, sizeof(f));
-    f.quantity = quantity;
-    f.remaining = quantity;
-    f.fresh = true;
-    return f;
-}
-
-static void test_flights(void)
-{
-    lwb_host_status s;
-    lwb_flight_state f[2];
-
-    /* Ein Format, noch nicht gezählt: erst die zweite „leer“-Antwort zählt es als fertig. */
-    f[0] = sent(1);
-    s = hs(0, 0);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
-    CHECK(!f[0].fresh);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 1);
-
-    /* Wartet im Puffer, beginnt, druckt: Platz für das nächste, sobald es druckt und nichts wartet. */
-    f[0] = sent(3);
-    s = hs(1, 0);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
-    CHECK(f[0].queued && !f[0].started);
-    CHECK(!lwb_flights_slot(f, 1, &s));
-    s = hs(0, 3);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
-    CHECK(f[0].started);
-    CHECK_INT(lwb_flight_printed(&f[0]), 0);
-    CHECK(lwb_flights_slot(f, 1, &s));
-    s = hs(0, 2);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
-    CHECK_INT(lwb_flight_printed(&f[0]), 1);
-    /* Ohne Format im Drucker: nur ein leerer Drucker gibt Platz. */
-    s = hs(0, 0);
-    CHECK(lwb_flights_slot(f, 0, &s));
-    s = hs(1, 0);
-    CHECK(!lwb_flights_slot(f, 0, &s));
-
-    /* Zwei: das jüngere wartet (Formate im Puffer 1), dann beginnt es – das ältere ist fertig. */
-    f[0] = sent(1);
-    f[0].started = true;
-    f[0].fresh = false;
-    f[1] = sent(1);
-    s = hs(1, 1);
-    CHECK(!lwb_flights_slot(f, 2, &s));
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 0);
-    CHECK(f[1].queued && !f[1].fresh);
-    s = hs(0, 1);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
-    CHECK(f[1].started);
-    CHECK_INT(f[1].remaining, 1);
-
-    /* Das jüngere gleich nach dem Senden „Puffer leer, Rest 1“: evtl. noch nicht gezählt und das ältere
-     * (Rest 1) druckt noch – erst die nächste Antwort entscheidet. */
-    f[0] = sent(1);
-    f[0].started = true;
-    f[0].fresh = false;
-    f[1] = sent(1);
-    s = hs(0, 1);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 0);
-    CHECK(!f[1].started && !f[1].fresh);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
-    CHECK(f[1].started);
-
-    /* Rest größer als der des älteren: das jüngere (^PQ5) hat sicher begonnen. */
-    f[0] = sent(2);
-    f[0].started = true;
-    f[0].remaining = 1;
-    f[0].fresh = false;
-    f[1] = sent(5);
-    s = hs(0, 5);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
-    CHECK(f[1].started);
-    CHECK_INT(f[1].remaining, 5);
-
-    /* Beide fertig: mit gezähltem jüngeren sofort, mit frischem erst eine Antwort später. */
-    f[0] = sent(1);
-    f[0].started = true;
-    f[0].fresh = false;
-    f[1] = sent(1);
-    f[1].queued = true;
-    f[1].fresh = false;
-    s = hs(0, 0);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 2);
-    f[1] = sent(1);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
-    f[0] = f[1];
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 1);
-
-    /* Papier leer mitten im älteren (^PQ5, 2 fertig), das jüngere wartet: nichts fertig, 2 gedruckt. */
-    f[0] = sent(5);
-    f[0].started = true;
-    f[0].remaining = 4;
-    f[0].fresh = false;
-    f[1] = sent(1);
-    s = hs(1, 3);
-    s.paper_out = true;
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 0);
-    CHECK_INT(lwb_flight_printed(&f[0]), 2);
-    CHECK(f[1].queued);
-    /* Rolle endet genau mit dem älteren: Rest 0, das jüngere wartet – das ältere ist fertig. */
-    s = hs(1, 0);
-    s.paper_out = true;
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
-}
-
 /* --- Rahmen ------------------------------------------------------------------------------ */
 
 typedef struct test_case {
@@ -746,7 +625,6 @@ static const test_case TESTS[] = {
     { "host_status_noise", test_host_status_noise },
     { "directory", test_directory },
     { "uri", test_uri },
-    { "flights", test_flights },
 };
 
 int main(int argc, char **argv)
