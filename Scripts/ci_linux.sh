@@ -158,7 +158,8 @@ install_swift() {
     if command -v gpg >/dev/null 2>&1; then
         local keyring="${download}/gnupg"
         lw_run curl -fsSL --retry 3 -o "${download}/${name}.tar.gz.sig" "${url}.sig"
-        lw_run curl -fsSL --retry 3 -o "${download}/all-keys.asc" "https://www.swift.org/keys/all-keys.asc"
+        # --compressed: swift.org liefert die Schlüsseldatei mit „Content-Encoding: gzip“ aus.
+        lw_run curl -fsSL --compressed --retry 3 -o "${download}/all-keys.asc" "https://www.swift.org/keys/all-keys.asc"
         lw_run mkdir -m 700 "${keyring}"
         lw_run gpg --batch --quiet --homedir "${keyring}" --import "${download}/all-keys.asc"
         if ! lw_run gpg --batch --quiet --homedir "${keyring}" --verify "${download}/${name}.tar.gz.sig" \
