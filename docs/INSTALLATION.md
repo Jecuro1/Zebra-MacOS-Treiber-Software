@@ -931,7 +931,7 @@ dieser Stelle nicht vorhanden.
 | Druckeinstellungen › Druckmodus: Thermotransfer, Thermo-Direkt | Druckmodus (nur die Verfahren des Modells) | Druckoptionen › Druckmodus | `lwMediaType`: `ThermalTransfer`, `DirectThermal` (`^MT`) |
 | Versatz › Oben / Links (mm) | Versatz › Oben, Links | Druckoptionen › Versatz oben, Versatz links | `lwLabelTop`: −120 … 120 (`^LT`), `lwLabelLeft`: −9999 … 9999 Punkte (`^LS`) |
 | Erweiterte Einstellungen › Rückzug: Kein Rückzug, Vor dem Drucken, Nach dem Drucken, Standard | Erweiterte Einstellungen › Rückzug | Druckoptionen › Rückzug | `lwBackfeed`: `Off`, `Before`, `After`, `Normal` (`~JS`) |
-| Erweiterte Einstellungen › Pausieren: Keine Pause oder nach N Etiketten | Pausieren: „Keine Pause“ oder „Nach Etiketten“ mit Anzahl 1 … 9999 | Druckoptionen › Pausieren (Keine Pause, nach 1, 2, 5, 10, 25, 50, 100 Etiketten) | `lwPauseEvery`: `0` … `9999` (`^PQ n,p,0,N`, nur ZPL) |
+| Erweiterte Einstellungen › Pausieren: Keine Pause oder nach N Etiketten | Pausieren: „Keine Pause“ oder „Nach Etiketten“ mit Anzahl 1 … 9999 | Druckoptionen › Pausieren (Keine Pause, nach 1, 2, 5, 10, 25, 50, 100 Etiketten) | `lwPauseEvery`: `0` … `9999` (nur ZPL; Pause nach jedem N-ten Etikett des ganzen Auftrags, nicht nach dem letzten – `^PQ n,g,0,N`) |
 | Erweiterte Einstellungen › Steuerzeichen: Standard, Intern | Steuerzeichen; bei „Intern“ Formatpräfix, Steuerpräfix und Trennzeichen | Druckoptionen › Steuerzeichen (die Zeichen selbst nur über die App bzw. `lpadmin`) | `lwControlChars`: `Standard`, `Printer`; Zeichen `lwFormatPrefix`, `lwControlPrefix`, `lwDelimiter` (ASCII-Code 33 … 126) |
 | Erweiterte Einstellungen › RTC aktualisieren: Druckzeit starten, Jedes Etikett, Jede Minute | RTC aktualisieren | Druckoptionen › RTC aktualisieren | `lwRTC`: `JobStart`, `EveryLabel`, `EveryMinute` (`^ST`, nur ZPL) |
 | Aufträge vor dem Drucken abbrechen › „Alle aktuellen und nächsten Druckjobs löschen“, Verzögerung (ms, Standard 1000) | Aufträge vor dem Drucken abbrechen › „Alle aktuellen und nächsten Druckjobs löschen“, Verzögerung (ms, Standard 1000) | Druckoptionen › Aufträge vor dem Drucken abbrechen, Verzögerung (Abbrechen) | `lwCancelBefore=True` (`~JA`, ZPL und EPL), `lwCancelDelay`: 0 … 10000 ms |
@@ -945,7 +945,7 @@ dieser Stelle nicht vorhanden.
 |---|---|---|---|
 | Modus: Abreißen, Spendemodus, Abschneider, Verzögerter Abschneider, Aufwickeln, Linerless ablösen, Linerless schneiden, Linerless verzögert schneiden, Linerless aufwickeln, Linerless-Abriss, Applikator | Bedienermodus › Modus – die Modi des Modells (dazu „Kiosk“), Linerless nur mit ZPL und Linerless-Ausstattung | Bedienermodus › Modus | `lwPrintMode`: `TearOff`, `PeelOff`, `Cutter`, `DelayedCut`, `Rewind`, `LinerlessPeel`, `LinerlessCut`, `LinerlessDelayedCut`, `LinerlessRewind`, `LinerlessTear`, `Applicator`, `Kiosk` (`^MM`; Linerless per SGD `media.printmode`) |
 | Versatz (mm) | Versatz (Abreißversatz) | Bedienermodus › Versatz | `lwTearOff`: −120 … 120 Punkte (`~TA`) |
-| Abschneider › Typ (nur in einem Modus mit Abschneider), „Schneiden alle N Etiketten“ | Abschneider › Typ: „Nur am Auftragsende“ oder „Nach Etikettenanzahl“, dann „Schneiden alle N Etiketten“ – nur in Modi mit Abschneider aktiv | Bedienermodus › Schneiden alle (Nur am Auftragsende, 1, 2, 5, 10, 25, 50, 100 Etiketten) | `lwCutEvery`: `0` … `9999` (`^PQ n,c,0,Y`) |
+| Abschneider › Typ (nur in einem Modus mit Abschneider), „Schneiden alle N Etiketten“ | Abschneider › Typ: „Nur am Auftragsende“ oder „Nach Etikettenanzahl“, dann „Schneiden alle N Etiketten“ – nur in Modi mit Abschneider aktiv | Bedienermodus › Schneiden alle (Nur am Auftragsende, 1, 2, 5, 10, 25, 50, 100 Etiketten) | `lwCutEvery`: `0` … `9999` (Schnitt nach jedem N-ten Etikett des ganzen Auftrags und nach dem letzten – `^PQ n,g,0,Y`, dazwischen `^XB`) |
 
 **Grafik Optionen**
 
@@ -989,9 +989,13 @@ dieser Stelle nicht vorhanden.
   Einschalten/Schließen und die Linerless-Modi. „Aufträge vor dem Drucken abbrechen“ wirkt bei ZPL
   und EPL; CPCL kennt keine Auftrags- und Etikettenbefehle. Die App weist bei der jeweiligen
   Einstellung darauf hin.
-* **Pausieren und Schneiden alle N Etiketten** zählen je Seite und Kopiengruppe (`^PQ`). Bei
-  sortierten Kopien eines mehrseitigen Dokuments wird keine Gruppe voll – der Drucker pausiert
-  bzw. schneidet dann erst am Auftragsende. „Pausieren“ hat Vorrang vor dem Schneiden.
+* **Pausieren und Schneiden alle N Etiketten** zählen über den ganzen Auftrag – alle Seiten und
+  Kopien, sortiert oder nicht. Mit „Pausieren: Nach Etiketten – 10“ druckt der Drucker 10 Etiketten,
+  hält an (Fortsetzen mit der Pause-Taste), druckt die nächsten 10 usw.; nach dem letzten Etikett
+  hält er nicht an. Geschnitten wird nach jedem N-ten Etikett und nach dem letzten. „Pausieren“ hat
+  Vorrang vor dem Schneiden. Der LabelWerk-Treiber und die App zeigen während einer solchen Pause
+  „Drucker pausiert – zum Fortsetzen die Pause-Taste am Drucker drücken“ und setzen danach fort,
+  ohne Etiketten nachzudrucken (ARCHITECTURE.md §8).
 * **Aktion beim Einschalten** wirkt erst beim nächsten Einschalten, also nur zusammen mit
   „Einstellungen im Drucker speichern“ oder „Dauerhaft im Drucker speichern“.
 * **Werte zwischen den Stufen des Druckdialogs** (etwa „Pausieren nach 3 Etiketten“ oder ein

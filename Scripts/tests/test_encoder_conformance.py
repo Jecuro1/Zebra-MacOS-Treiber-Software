@@ -447,6 +447,18 @@ def windows_cases(add) -> None:
             add("pause_%d_%s" % (pause, "sortiert" if collate else "einzeln"), [P_SMALL, P_ODD], copies=3,
                 collate=collate, pause_every=pause)
     add("pause_vor_schneiden", [P_ODD], copies=8, pause_every=4, cut_every=2)
+    # Pausieren/Schneiden alle N auftragsweit (Regression ZD421: Pause nach jedem Etikett)
+    add("pause_10_25_etiketten", [P_ODD], copies=25, pause_every=10, compression="Hex")
+    add("pause_10_25_seiten", [P_SMALL] * 25, pause_every=10, compression="Hex")
+    add("pause_10_kopien_ueber_grenze", [P_SMALL, P_ODD, P_TEXT], copies=4, collate=False, pause_every=10)
+    add("pause_10_kopien_volle_gruppen", [P_SMALL, P_ODD], copies=17, collate=False, pause_every=10)
+    add("pause_10_genau_am_ende", [P_ODD], copies=20, pause_every=10)
+    add("pause_1_jedes_etikett", [P_SMALL, P_ODD, P_TEXT], copies=2, pause_every=1)
+    add("pause_groesser_als_auftrag", [P_SMALL, P_ODD], copies=3, collate=False, pause_every=50)
+    add("schneiden_10_25_etiketten", [P_ODD], copies=25, cut_every=10, print_mode="Cutter")
+    add("schneiden_10_kopien_ueber_grenze", [P_SMALL, P_ODD], copies=17, collate=False, cut_every=10)
+    add("schneiden_2_seiten", [P_SMALL, P_ODD, P_TEXT, P_SMALL, P_ODD], cut_every=2)
+    add("schneiden_groesser_als_auftrag", [P_SMALL, P_ODD], copies=2, collate=False, cut_every=99)
     add("pause_EPL_CPCL_ignoriert_EPL", [P_ODD], copies=2, language="EPL", pause_every=3)
 
     # Eigene Steuerzeichen („Intern“)

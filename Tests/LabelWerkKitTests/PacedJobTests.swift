@@ -346,6 +346,32 @@ struct PacedJobSenderTests {
         #expect(await printer.printLog == Paced.expectedLog(labels: 3))
     }
 
+    /// „Pausieren alle 10“: Der Drucker hält mitten in `^PQ20,10,0,N` von selbst an (gewollte Pause, kein
+    /// Fehler). Der Auftrag wartet mit „Drucker pausiert“, sendet kein `~PS`, druckt nichts nach und
+    /// läuft nach der Pause-Taste weiter.
+    @Test("Gewollte Pause mitten im Format: warten, kein ~PS, kein Nachdruck")
+    func programmedPauseInBatch() async throws {
+        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(10))
+        await printer.scheduleFault(.paused, afterLabels: 10)
+        let log = EventLog()
+        let options = PacedJobOptions(pollInterval: .milliseconds(5), waitPollInterval: .milliseconds(25),
+                                      reprintAfterError: 2)
+        let job = Task {
+            try await PacedJobSender(client: client, options: options)
+                .send(Paced.job(labels: 2, quantity: 10), onEvent: log.append)
+        }
+        #expect(await Paced.waitUntil { log.waitReasons == [.paused] })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await printer.printLog.count == 10)
+        #expect(!log.contains { $0 == .resumeSent })
+        await printer.setPaused(false)
+        let result = try await job.value
+        #expect(result.total == 20)
+        #expect(await printer.printLog == Paced.expectedLog(labels: 2, quantity: 10))
+        #expect(!log.contains { $0 == .resumeSent })
+        #expect(PacedJobWaitReason.paused.message.hasPrefix("Drucker pausiert – zum Fortsetzen die Pause-Taste"))
+    }
+
     @Test("^PQ > 1: Fortschritt Etikett für Etikett, Papier leer mitten in der Menge")
     func quantityProgress() async throws {
         let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(60))

@@ -181,14 +181,14 @@ passenden Katalogformate und `*CustomPageSize` mit `*MaxMediaWidth`/`*MaxMediaHe
 | | `lwLabelTop` (Versatz oben) | `Default`, `-120`…`120` Punkte in 10er-Schritten, Text in mm | `Default` |
 | | `lwLabelLeft` (Versatz links) | `Default`, `-200`…`200` Punkte in 10er-Schritten, Text in mm | `Default` |
 | | `lwBackfeed` (Rückzug) | `Default` `Off` (Kein Rückzug) `Before` (Vor dem Drucken) `After` (Nach dem Drucken) `Normal` (Standard) | `Default` |
-| | `lwPauseEvery` (Pausieren) | `0` (Keine Pause) `1 2 5 10 25 50 100` (ZPL; zählt je Seite und Kopiengruppe – ohne Wirkung bei sortierten Aufträgen mit mehreren Seiten) | `0` |
+| | `lwPauseEvery` (Pausieren) | `0` (Keine Pause) `1 2 5 10 25 50 100` (ZPL; zählt über den ganzen Auftrag, keine Pause nach dem letzten Etikett) | `0` |
 | | `lwControlChars` (Steuerzeichen) | `Standard`, `Printer` (Intern) (ZPL) | `Standard` |
 | | `lwRTC` (RTC aktualisieren) | `Default` `JobStart` (Druckzeit starten) `EveryLabel` (Jedes Etikett) `EveryMinute` (Jede Minute) (ZPL) | `Default` |
 | | `lwCancelBefore` (Aufträge vor dem Drucken abbrechen) | Boolean; `True` = „Alle aktuellen und nächsten Druckjobs löschen“ (ZPL, EPL) | `False` |
 | | `lwCancelDelay` (Verzögerung) | `0 250 500 1000 2000 3000 5000 10000` ms (ZPL, EPL) | `1000` |
 | Bedienermodus | `lwPrintMode` (Modus) | `Default` + Modi des Modells (Abreißen, Spendemodus, Abschneider, Verzögerter Abschneider, Aufwickeln, Applikator, Kiosk); Linerless ablösen/schneiden/verzögert schneiden/aufwickeln, Linerless-Abriss nur bei Modellen mit Ausstattung `linerless` und ZPL | `Default` |
 | | `lwTearOff` (Versatz) | `Default`, `-120`…`120` Punkte in 10er-Schritten | `Default` |
-| | `lwCutEvery` (Schneiden alle) | `0 1 2 5 10 25 50 100` – nur Modelle mit Schneider/verzögertem Schnitt (zählt wie `lwPauseEvery` je Seite und Kopiengruppe) | `0` |
+| | `lwCutEvery` (Schneiden alle) | `0 1 2 5 10 25 50 100` – nur Modelle mit Schneider/verzögertem Schnitt (zählt wie `lwPauseEvery` über den ganzen Auftrag; nach dem letzten Etikett wird immer geschnitten) | `0` |
 | Grafik Optionen | `lwDither` | `Threshold` `Ordered` `Halftone` `FloydSteinberg` `Atkinson` `Stucki` | `Threshold` |
 | | `lwThreshold` | `64 96 128 160 192` | `128` |
 | | `lwCompression` | `Z64` `ACS` `Hex` | `Z64` |

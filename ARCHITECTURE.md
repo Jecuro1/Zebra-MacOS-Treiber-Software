@@ -250,7 +250,7 @@ extension PrintSettings {        // neue gespeicherte Eigenschaften (Standardwer
     var markOffset: Int? = nil              // Punkte −80…283, ^MNM,{n} (nur blackMark)
     var stopAtLastElement: Bool = false     // nur Endlosmaterial
     var stopOffset: Int = 0                 // Punkte 0…32000
-    var pauseEvery: Int = 0                 // 0…9999, ^PQ{n},{p},0,N (Vorrang vor cutEvery)
+    var pauseEvery: Int = 0                 // 0…9999, auftragsweit über ^PQ{n},{g},0,N (Vorrang vor cutEvery, §8)
     var controlCharacters: ControlCharacters? = nil   // nil = „Standard“, sonst „Intern“ (Zeichen des Druckers)
     var rtcUpdate: RTCUpdate? = nil
     var cancelJobsBeforePrint: Bool = false // ~JA
@@ -1352,9 +1352,9 @@ danach wie gewohnt gerastert).
 ^PO{I|N}\n                            R == 180 ? I : N
 ^PM{Y|N}\n                            mirror ? Y : N
 ^FO0,0^GFA,{total},{total},{bpr},{daten}^FS\n
-^PQ{n}\n                              ^PQ{n},{pauseEvery},0,N falls pauseEvery > 0 (Vorrang),
-                                      sonst ^PQ{n},{cutEvery},0,Y falls cutEvery > 0
-^JUS\n                                nur beim ersten Etikett, falls saveToPrinter
+^PQ{n}\n                              ohne pauseEvery/cutEvery; sonst je Format (s. u.)
+                                      ^PQ{n}  |  ^PQ{n},{g},0,N  |  ^PQ{n},{g},0,Y  |  ^PQ{n},{n},0,Y\n^XB
+^JUS\n                                nur im ersten Format des Auftrags, falls saveToPrinter
 {labelEndCommands}\n                  falls nicht leer
 ^XZ\n
 — Ende —
@@ -1367,11 +1367,43 @@ danach wie gewohnt gerastert).
 * Kopien: `collate == false` oder nur eine Seite → je Seite `^PQ{copies}`.
   `collate == true` und > 1 Seite → gesamte Seitenfolge `copies`-mal wiederholen, je `^PQ1`.
 * Höhe `^LL` = Bitmaphöhe.
-* **Pausieren/Schneiden alle N Etiketten** (`pauseEvery`, `cutEvery`): `^PQ` zählt Gruppen innerhalb
-  der Menge **eines** Formats. Beide gelten deshalb je Seite und Kopiengruppe; bei sortierten
-  Aufträgen mit mehreren Seiten (jedes Etikett `^PQ1,{p},0,…`) wird eine Gruppe von p ≥ 2 nie voll –
-  der Drucker pausiert bzw. schneidet dann nicht zwischendurch (bewusst unverändert, in allen drei
-  Encodern gleich; ohne Sortierung bzw. mit einer Seite wirkt der Wert wie im Windows-Treiber).
+* **Pausieren/Schneiden alle N Etiketten** (`pauseEvery`, `cutEvery`, nur ZPL; Pausieren hat Vorrang):
+  gezählt wird **über den ganzen Auftrag** (alle Seiten, Kopien und Sortierwiederholungen). Der
+  Drucker pausiert bzw. schneidet nach Etikett N, 2N, 3N … des Auftrags; nach dem letzten Etikett
+  wird **nicht pausiert** und **immer geschnitten**.
+
+  *Grundlage* (ZPL-Handbuch `^PQq,p,r,o`,
+  https://docs.zebra.com/us/en/printers/software/zpl-pg/c-zpl-zpl-commands/r-zpl-pq.html): `p` ist
+  die Zahl der Etiketten zwischen zwei Pausen (im Abschneide-Modus: zwischen zwei Schnitten); `o = Y`
+  unterdrückt die Pause. Der Drucker pausiert bzw. schneidet nach je `p` Etiketten **und am Ende der
+  Menge `q` des Formats**. Früher schrieb LabelWerk `^PQ{n},{N},0,N` in jedes Format – bei
+  einer Seite je Etikett (mehrseitiges Dokument, sortierte Kopien) hielt ein ZD421 mit „Pausieren:
+  Nach Etiketten – 10“ deshalb nach **jedem** Etikett an. `^PP`/`~PP` scheiden aus: `~PP` pausiert
+  sofort, `^PP` erst „nachdem ein oder mehrere Etiketten gedruckt sind“ – beides lässt sich nicht an
+  eine Etikettenzahl binden (…/r-zpl-pp-pp.html). `^XB` (…/r-zpl-xb.html) unterdrückt Schnitt und
+  Rückzug nach dem Format.
+
+  *Aufteilung* (`lw_zpl_groups` in C, `ZPLGroups.formats` in Swift, `zpl_groups` in der
+  Python-Referenz – identisch): Ein Etikett mit Menge q, vor dem `printed` Etiketten des Auftrags
+  liegen, wird in höchstens drei Formate mit demselben Rumpf (`^XA` … `^FS`) geteilt:
+  (1) bis zur nächsten Grenze (`N − printed mod N` Etiketten, falls nicht schon an einer Grenze),
+  (2) volle Gruppen (`k·N`), (3) der Rest (< N). Beim Pausieren steht eine letzte volle Gruppe allein,
+  damit ihre Pause entfallen kann, falls sie den Auftrag beendet. Je Format mit Menge n, g = min(n, N):
+
+  | Formatende | Pausieren | Schneiden |
+  |---|---|---|
+  | an einer Grenze, nicht das letzte Format des Auftrags | `^PQ{n},{g},0,N` | `^PQ{n},{g},0,Y` |
+  | an einer Grenze, letztes Format | `^PQ{n}` | `^PQ{n},{g},0,Y` |
+  | keine Grenze, nicht das letzte Format | `^PQ{n}` | `^PQ{n},{n},0,Y` + `^XB` |
+  | keine Grenze, letztes Format | `^PQ{n}` | `^PQ{n},{g},0,Y` |
+
+  `^JUS` steht nur im ersten Format des Auftrags, `labelEndCommands` in jedem Format; `^ST`
+  (`EVERY_LABEL`) und `PAGE:` bleiben je Etikett. Der C-Filter kennt das letzte Etikett erst beim
+  nächsten Etikett bzw. in `lw_job_finish`: Hängt das Formatende davon ab, hält er `^PQ` … `^XZ`
+  bis dahin zurück (auch bei Abbruch wird es als letztes Format geschrieben). Beispiel 25 Etiketten,
+  `pauseEvery` 10: eine Seite, 25 Kopien → `^PQ20,10,0,N`, `^PQ5`; 25 Seiten → je `^PQ1`, nur
+  Etikett 10 und 20 mit `^PQ1,1,0,N`. Ohne `cutEvery` schneidet ein Drucker im Abschneide-Modus
+  nach eigener Voreinstellung (Zebra: nach jedem Etikett).
 * **`^MF`** ist eine vorübergehende Einstellung: Die Aktion beim Schließen des Druckkopfs gilt sofort
   (bis zum Ausschalten), die Aktion beim Einschalten erst beim nächsten Einschalten – also nur, wenn
   die Einstellungen gespeichert werden (`saveToPrinter`/`lwSaveSettings` → `^JUS`, in der App auch
@@ -1455,7 +1487,7 @@ Etikett entfallen ebenso wie alle ZPL-Optionen.
 | `lwMarkOffset` | `Default`, `-80`…`283` Punkte (PPD: -10 -5 -3 -2 -1 0 1 2 3 4 5 10 15 20 25 30 35 mm je Auflösung) | `^MNM,n` (nur `BlackMark`, nur ZPL); mm-Werte außerhalb des Bereichs entfallen |
 | `lwStopAtLast` | `False` `True` | nur `Continuous`: Seitenhöhe = letzte schwarze Zeile + 1 + `lwStopOffset` |
 | `lwStopOffset` | `0`…`32000` Punkte (PPD: 0 1 2 3 5 10 mm je Auflösung) | Abstand nach dem letzten Element |
-| `lwPauseEvery` | `0`…`9999` (PPD: 0 1 2 5 10 25 50 100) | `^PQn,p,0,N` (Vorrang vor `lwCutEvery`; je Seite und Kopiengruppe, ohne Wirkung bei sortierten Aufträgen mit mehreren Seiten, §8) |
+| `lwPauseEvery` | `0`…`9999` (PPD: 0 1 2 5 10 25 50 100) | Pause nach jedem N-ten Etikett des Auftrags, nicht nach dem letzten (`^PQn,g,0,N`, Formate geteilt, §8; Vorrang vor `lwCutEvery`) |
 | `lwControlChars` | `Standard` `Printer` | `Printer` („Intern“): eigene Steuerzeichen aus `lwFormatPrefix`/`lwControlPrefix`/`lwDelimiter` |
 | `lwFormatPrefix` `lwControlPrefix` `lwDelimiter` | `33`…`126` (dezimaler ASCII-Code, nicht in der PPD) | ersetzt `^` / `~` / `,`; fehlend oder ungültig → Standardzeichen |
 | `lwRTC` | `Default` `JobStart` `EveryLabel` `EveryMinute` | `^ST` (Ortszeit) |
@@ -1465,7 +1497,7 @@ Etikett entfallen ebenso wie alle ZPL-Optionen.
 | `lwDither` | `Threshold` `Ordered` `Halftone` `FloydSteinberg` `Atkinson` `Stucki` | |
 | `lwThreshold` | `1`…`254` (PPD: 64 96 128 160 192) | |
 | `lwCompression` | `Z64` `ACS` `Hex` | |
-| `lwCutEvery` | `0`…`9999` (PPD: 0 1 2 5 10 25 50 100) | `^PQn,c,0,Y` (je Seite und Kopiengruppe wie `lwPauseEvery`) |
+| `lwCutEvery` | `0`…`9999` (PPD: 0 1 2 5 10 25 50 100) | Schnitt nach jedem N-ten Etikett des Auftrags und nach dem letzten (`^PQn,g,0,Y`, sonst `^PQn,n,0,Y` + `^XB`, §8) |
 | `lwCalibrate` `lwSaveSettings` `lwSkipBlank` | `False` `True` | |
 | `lwStartCmd` `lwEndCmd` | Base64url (UTF-8, ohne Padding) | Rohbefehle vor/nach dem Auftrag |
 | `lwLabelStartCmd` `lwLabelEndCmd` | Base64url (UTF-8, ohne Padding) | Rohbefehle am Anfang/Ende jedes Etiketts |

@@ -41,8 +41,8 @@ enum CommandCatalog {
         OptionSpec("tear-off", value: "-120…120", "Abreißposition in Punkten (~TA), Standard: Druckereinstellung"),
         OptionSpec("backfeed", value: "after|before|normal|off", "Rückzugsfolge (~JS), Standard: Druckereinstellung"),
         OptionSpec("cut-every", value: "0…9999",
-                   "Nach jeweils N Etiketten schneiden (^PQ; zählt je Seite und Kopiengruppe – ohne Wirkung bei sortierten "
-                   + "Aufträgen mit mehreren Seiten), Standard: 0 = nur am Auftragsende"),
+                   "Nach jeweils N Etiketten schneiden (^PQ; zählt über den ganzen Auftrag, nach dem letzten Etikett "
+                   + "wird immer geschnitten), Standard: 0 = nur am Auftragsende"),
         OptionSpec("calibrate", "Vor dem Auftrag kalibrieren (~JC)"),
         OptionSpec("save-settings", "Einstellungen dauerhaft im Drucker speichern (^JUS)"),
         OptionSpec("skip-blank", "Leere Etiketten nicht drucken"),
@@ -54,8 +54,8 @@ enum CommandCatalog {
         OptionSpec("stop-at-last", "Bei letztem Element stoppen: Etikett endet nach der letzten schwarzen Zeile (nur --tracking continuous)"),
         OptionSpec("stop-offset", value: "0…32000", "Stoppversatz in Punkten nach dem letzten Element (Standard: 0)"),
         OptionSpec("pause-every", value: "0…9999",
-                   "Nach jeweils N Etiketten pausieren (^PQn,N,0,N; Vorrang vor --cut-every; zählt je Seite und Kopiengruppe – "
-                   + "ohne Wirkung bei sortierten Aufträgen mit mehreren Seiten)"),
+                   "Nach jeweils N Etiketten pausieren (^PQ; Vorrang vor --cut-every; zählt über den ganzen Auftrag, "
+                   + "keine Pause nach dem letzten Etikett)"),
         OptionSpec("control-chars", value: "standard|printer",
                    "Steuerzeichen: standard (^ ~ ,) oder printer = Zeichen aus --format-prefix/--control-prefix/--delimiter"),
         OptionSpec("format-prefix", value: "zeichen|33…126", "Formatpräfix statt ^ (nur mit --control-chars printer)"),

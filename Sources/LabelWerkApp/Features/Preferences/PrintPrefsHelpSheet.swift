@@ -40,7 +40,7 @@ extension PrintPrefsSetting {
         case .backfeed:
             return tr("Wann das Etikett nach dem Abreißen oder Spenden zurückgezogen wird (~JS): kein Rückzug, vor dem Drucken, nach dem Drucken oder Standard (überwiegend vor dem Drucken).")
         case .pauseEvery:
-            return tr("Hält den Drucker nach jeweils N Etiketten an (^PQ n,N,0,N), z. B. zum Entnehmen. Hat Vorrang vor „Schneiden alle N Etiketten“. Gezählt wird je Seite und Kopiengruppe: Bei sortierten Aufträgen mit mehreren Seiten (jede Seite einzeln) pausiert der Drucker ab N = 2 nicht. Nur ZPL.")
+            return tr("Hält den Drucker nach jeweils N Etiketten an, z. B. zum Entnehmen: Gezählt wird über den ganzen Auftrag – alle Seiten und Kopien. Bei 10 druckt der Drucker 10 Etiketten und pausiert; mit der Pause-Taste am Drucker geht es mit den nächsten 10 weiter. Nach dem letzten Etikett des Auftrags hält er nicht an. Hat Vorrang vor „Schneiden alle N Etiketten“. Nur ZPL.")
         case .controlCharacters:
             return tr("„Standard“ verwendet ^, ~ und , als Steuerzeichen. „Intern“ verwendet die im Drucker eingestellten Zeichen (^CC, ^CT, ^CD) für alle vom Treiber erzeugten Befehle – eigene Befehle bleiben unverändert. Nur ZPL.")
         case .rtcUpdate:
@@ -64,7 +64,7 @@ extension PrintPrefsSetting {
         case .tearOff:
             return tr("Feinjustierung der Abreiß- bzw. Spendeposition (~TA, −120 bis 120 Punkte).")
         case .cutEvery:
-            return tr("Mit Abschneider: nur am Auftragsende schneiden oder nach jeweils N Etiketten (^PQ n,N,0,Y). Gezählt wird je Seite und Kopiengruppe: Bei sortierten Aufträgen mit mehreren Seiten schneidet der Drucker ab N = 2 nicht zwischendurch.")
+            return tr("Mit Abschneider: nur am Auftragsende schneiden oder nach jeweils N Etiketten. Gezählt wird über den ganzen Auftrag – alle Seiten und Kopien; nach dem letzten Etikett wird immer geschnitten. Nur ZPL.")
         case .dither:
             return tr("Wie Graustufen und Fotos in Druckpunkte umgewandelt werden: Schwellenwert für Text und Barcodes, Raster- oder Fehlerdiffusionsverfahren für Bilder.")
         case .threshold:

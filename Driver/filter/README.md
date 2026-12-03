@@ -73,13 +73,13 @@ PPD-Auswahl liegen (auch als `Custom.37`) und werden auf gültige Bereiche begre
 | `lwDither` | `Threshold` `Ordered` `Halftone` `FloydSteinberg` `Atkinson` `Stucki` | Rasterverfahren |
 | `lwThreshold` | 1…254 (Standard 128) | Schwelle bzw. Helligkeitsbezug |
 | `lwCompression` | `Z64` `ACS` `Hex` | ZPL-Grafikdaten (`^GFA`) |
-| `lwCutEvery` | 0…9999 | `^PQn,c,0,Y` |
+| `lwCutEvery` | 0…9999 | Schnitt nach jedem N-ten Etikett des Auftrags und nach dem letzten (`^PQn,g,0,Y`; Formate ohne Grenze `^PQn,n,0,Y` + `^XB`), nur ZPL |
 | `lwCalibrate` `lwSaveSettings` `lwSkipBlank` | `True`/`False` | `~JC`, `^JUS` (erstes Etikett), leere Seiten überspringen |
 | `lwStartCmd` `lwEndCmd` | Base64url (UTF-8, ohne Padding); `None`/`Default` = leer | Rohbefehle vor/nach dem Auftrag (ZPL, EPL) |
 | `lwRotation` | `0` `90` `180` `270` | Drehung im Uhrzeigersinn: 90/270 dreht die Bitmap vor dem Abschneiden (alle Sprachen), 180 wie `lwRotate180`; `0` überlässt `lwRotate180` die Wahl |
 | `lwMarkOffset` | `Default`, −80…283 Punkte | `^MNM,n` – nur mit `BlackMark` und nur ZPL |
 | `lwStopAtLast` / `lwStopOffset` | `True`/`False` / 0…32000 Punkte | nur `Continuous`: Seitenhöhe = letzte schwarze Zeile + 1 + Versatz (mindestens 1; darüber hinaus weiße Zeilen) |
-| `lwPauseEvery` | 0…9999 | `^PQn,p,0,N` (Vorrang vor `lwCutEvery`), nur ZPL; zählt wie `lwCutEvery` je Seite und Kopiengruppe (bei sortierten Aufträgen mit mehreren Seiten ohne Wirkung) |
+| `lwPauseEvery` | 0…9999 | Pause nach jedem N-ten Etikett des ganzen Auftrags, nicht nach dem letzten (`^PQn,g,0,N`; Etiketten werden dazu in bis zu drei Formate geteilt, ARCHITECTURE.md §8), Vorrang vor `lwCutEvery`, nur ZPL |
 | `lwControlChars` | `Standard` `Printer` | `Printer` („Intern“): `lwFormatPrefix`/`lwControlPrefix`/`lwDelimiter` (ASCII 33…126, ungültig/fehlend → `^`/`~`/`,`) ersetzen die Zeichen in allen selbst erzeugten ZPL-Befehlen – nicht in Grafikdaten, SGD-Zeile und Rohbefehlen; auch `commandtolabelwerk` (`~WC`, `~JC`) |
 | `lwRTC` | `Default` `JobStart` `EveryLabel` `EveryMinute` | `^XA^STmm,dd,yyyy,hh,mm,ss,M^XZ` (Ortszeit) im Kopf, bei `EveryLabel` vor jedem weiteren Etikett, bei `EveryMinute` vor einem Etikett, sobald ≥ 60 s vergangen sind; nur ZPL |
 | `lwCancelBefore` / `lwCancelDelay` | `True`/`False` / 0…10000 ms (Standard 1000) | `~JA` am Auftragsanfang vor den Startbefehlen (ZPL; EPL wörtlich; `~JA` löscht die Daten vor sich im Eingangspuffer), danach Ausgabe leeren und warten |
