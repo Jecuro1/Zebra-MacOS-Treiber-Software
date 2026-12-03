@@ -233,7 +233,15 @@ typedef struct lwb_flight_state {
     bool started;       /* der Drucker druckt es (bzw. hat es begonnen) */
     bool queued;        /* im Empfangspuffer gesehen („formats in receive buffer“ ≥ 1) */
     bool fresh;         /* gesendet, seither noch keine ~HS-Antwort ausgewertet */
+    int idle_seen;      /* Antworten in Folge „nicht im Puffer, kein Rest“, ohne dass es begonnen hat */
 } lwb_flight_state;
+
+/**
+ * So viele Antworten in Folge „Puffer leer, kein Rest“ braucht ein Format, das nie als druckend gesehen
+ * wurde, um als fertig zu gelten: Zwischen dem Verlassen des Empfangspuffers und dem ersten gemeldeten Rest
+ * bereitet der Drucker das Format vor (Grafik aufbauen) – eine einzelne Antwort darin sähe „fertig“.
+ */
+#define LWB_IDLE_CONFIRM 2
 
 /**
  * Wertet eine ~HS-Antwort für die gesendeten Formate flights[0, count) aus (älteste zuerst, höchstens
@@ -244,10 +252,12 @@ typedef struct lwb_flight_state {
  * Grundlage (~HS, ZPL-Handbuch): „formats in receive buffer“ zählt empfangene, noch nicht begonnene
  * Formate, „labels remaining in batch“ die Restetiketten der laufenden ^PQ-Menge (das unterbrochene
  * Etikett zählt mit). Weil höchstens ein Format wartet, gilt: Formate im Puffer > 0 ⇒ das jüngste
- * wartet, das ältere druckt (Rest > 0) bzw. ist fertig (Rest 0); Puffer leer und Rest > 0 ⇒ das jüngste
- * druckt (das ältere ist fertig). Ein gerade gesendetes Format zählt der Drucker evtl. erst eine
- * Antwort später: Solange es `fresh` ist, schließen „Puffer leer“ und ein Rest, der nicht größer als
- * der des älteren ist, nichts (die nächste Antwort entscheidet) – wie bisher „zweimal leer“.
+ * wartet, das ältere druckt (Rest > 0) bzw. ist fertig (Rest 0). Puffer leer und Rest > 0 ⇒ das jüngere
+ * druckt (das ältere ist fertig), wenn das jüngere im Puffer gesehen wurde oder der Rest größer als der
+ * des älteren ist – sonst bleibt es offen (das jüngere evtl. noch nicht gezählt). Ein gerade gesendetes
+ * Format zählt der Drucker evtl. erst eine Antwort später (`fresh`); ein Format, das nie als druckend
+ * gesehen wurde, gilt erst nach LWB_IDLE_CONFIRM Antworten „Puffer leer, kein Rest“ in Folge als
+ * fertig (`idle_seen`).
  */
 size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status);
 

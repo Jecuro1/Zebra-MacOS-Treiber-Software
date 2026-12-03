@@ -988,32 +988,46 @@ size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host
                 done = 1;
         } else if (fib > 0) {
             h->queued = true;           /* wartet im Puffer (ein Rest davor gehört nicht zum Auftrag) */
+            h->idle_seen = 0;
         } else if (rem > 0) {
             h->started = true;
             h->remaining = clamp_remaining(rem, h->quantity);
+            h->idle_seen = 0;
         } else if (h->queued || !h->fresh) {
-            done = 1;                   /* nicht mehr im Puffer, kein Rest: fertig */
+            /* Nicht (mehr) im Puffer, kein Rest: fertig – oder der Drucker bereitet es gerade vor (hat es
+             * aus dem Puffer genommen, meldet die Restetiketten aber erst, wenn es druckt). Erst eine
+             * zweite solche Antwort in Folge zählt es als fertig (wie früher „zweimal leer“). */
+            if (++h->idle_seen >= LWB_IDLE_CONFIRM)
+                done = 1;
         }
         /* fresh und leer: evtl. noch nicht gezählt – die nächste Antwort entscheidet */
     } else {
         lwb_flight_state *t = &flights[1];
         if (fib > 0) {
             t->queued = true;           /* das jüngere wartet */
+            t->idle_seen = 0;
             if (rem > 0)
                 h->remaining = clamp_remaining(rem, h->quantity);
             else
                 done = 1;
         } else if (rem > 0) {
-            if (t->queued || !t->fresh || rem > h->remaining) {
-                done = 1;               /* das jüngere hat begonnen, das ältere ist fertig */
+            /* Das jüngere hat begonnen und das ältere ist fertig – sicher nur, wenn das jüngere im Puffer
+             * gesehen wurde (und ihn jetzt verlassen hat) oder der Rest größer als der des älteren ist.
+             * Sonst bleibt offen, ob noch das ältere druckt (das jüngere evtl. nicht gezählt, z. B. weil
+             * der Drucker es schon vorbereitet) – warten; der Aufrufer sendet nichts Drittes. */
+            if (t->queued || rem > h->remaining) {
+                done = 1;
                 t->started = true;
                 t->remaining = clamp_remaining(rem, t->quantity);
+                t->idle_seen = 0;
             }
-            /* sonst: das jüngere ist evtl. noch nicht gezählt und das ältere druckt noch */
         } else {
-            done = 1;                   /* kein Rest: das ältere ist fertig */
+            /* Kein Rest: das ältere ist fertig. Das jüngere kann ebenfalls fertig sein oder gerade
+             * vorbereitet werden – das entscheidet (gezählt bzw. nicht mehr frisch) die nächste
+             * Antwort, wie für ein einzelnes Format. */
+            done = 1;
             if (t->queued || !t->fresh)
-                done = 2;               /* das jüngere auch (gezählt, nicht mehr im Puffer) */
+                t->idle_seen = 1;
         }
     }
     for (size_t k = done; k < count; k++)
