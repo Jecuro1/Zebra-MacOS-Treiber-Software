@@ -1023,8 +1023,7 @@ public struct PacedJobPlan: Sendable, Hashable {          // Zerlegung eines ZPL
 public struct PacedJobOptions: Sendable, Hashable {        // .standard
     pollInterval 250 ms, waitPollInterval 2 s, statusTimeout 3 s, reprintAfterError true (^XA^JZY^XZ),
     resumeAfterRecovery true (~PS nach behobenem Fehler), maxReconnectAttempts 6, reconnectDelay 2 s
-    (verdoppelt bis 30 s), maxSilentPolls 5, lookahead true (Vorauslauf, s. u.), lookaheadPollInterval
-    100 ms (höchstens pollInterval, solange Formate im Drucker sind)
+    (verdoppelt bis 30 s), maxSilentPolls 5
 }
 public enum PacedJobWaitReason: String { case mediaOut, ribbonOut, headOpen, paused, labelWaitingToBePeeled,
                                          headTemperature
@@ -1056,15 +1055,10 @@ extension PrinterClient {
 * **Ablauf:** `~HS` (mit den Steuerzeichen des Auftrags) prüft den Rückkanal – ohne Antwort, ohne Rückkanal
   (CUPS-Warteschlange), bei EPL/CPCL oder ohne druckendes Format: Versand in einem Stück wie
   `sendJob` (`unpaced`). Sonst: Kopf + `^XA^JZY^XZ` (mit `~JA`-Teilung und `cancelDelayMs` wie `sendJob`),
-  dann je Segment mit **Vorauslauf** wie das CUPS-Backend (§10 „Vorauslauf“, `PacedFlightState` ≙
-  `lwb_flight_state`): Ein Segment geht hinaus, wenn der Drucker leer und bereit ist oder das vorige
-  Segment zu drucken begonnen hat und keins wartet (`formats in receive buffer` = 0, `labels remaining`
-  > 0) – kein Teilformat, kein Wartegrund. Höchstens eins druckt, eins wartet; so sieht der Drucker
-  zwischen den Etiketten kein Auftragsende (im Abreißmodus sonst Vorschub und Rückzug je Etikett).
-  Fortschritt = fertige Segmente + (Menge − `labels remaining`) des druckenden; ein Segment ist fertig,
-  wenn das nächste beginnt bzw. der Drucker leer ist (ein gerade gesendetes zählt erst nach einer
-  weiteren Antwort als „schon fertig“). Segmente mit Download (`~DG`, `~DY`) erst in einen leeren
-  Drucker; `lookahead = false`: immer nur ein Segment im Drucker (früheres Verhalten). Wartegründe (Reihenfolge): Kopf offen, Papier leer, Farbband leer (nur Thermotransfer), Pause,
+  dann je Segment: warten, bis `formats in receive buffer` = 0, `labels remaining` = 0, kein Teilformat
+  und kein Wartegrund → Segment senden → abfragen (250 ms), Fortschritt = fertige Segmente +
+  (Menge − `labels remaining`), sobald das Format begonnen hat. So liegt nie mehr als ein Format im Drucker.
+  Wartegründe (Reihenfolge): Kopf offen, Papier leer, Farbband leer (nur Thermotransfer), Pause,
   Übertemperatur, Etikett im Spendemodus (nur bei ausstehenden Etiketten); Abfrage dann alle 2 s.
   Pause nach einem Fehler dieses Auftrags → `~PS`; Pause ohne vorherigen Fehler → warten.
 * **Abbruch** (Task-Abbruch): `~JA` in einem eigenen Task, Ereignis `cancelled`, dann `CancellationError`.
@@ -1077,13 +1071,10 @@ extension PrinterClient {
   Puffer behalten, weiter warten. Ist er leer, entscheidet der Merker (erst wenn der Drucker bereit ist –
   Fehler und Pausen werden mit den üblichen Ereignissen abgewartet), nie der letzte Wartegrund: vorhanden
   → er hat inzwischen fertig gedruckt, nichts wiederholen; fehlt → neu gestartet: Kopf (Prolog + `^JZY`,
-  mit `~JA`-Pause) und Merker erneut, dann vom druckenden Segment die zuletzt gemeldeten restlichen
-  Exemplare (`forResend`, an Pausen-/Schnittgrenzen geteilt; das zuletzt als gedruckt Gemeldete zählt)
-  und das wartende Segment ganz, in Auftragsreihenfolge und vor allem anderen – auch ohne vorherigen
-  Fehler; meldet der Drucker den Merker nicht → nichts wiederholen, Ereignis `uncertain(labels:)` (Rest
-  beider Segmente) und `PacedJobResult.uncertain`. Beim Senden abgebrochen: Teilformat → `~JX`; liegt das
-  Segment vollständig im Drucker (allein: Formate oder Restetiketten gemeldet; hinter einem druckenden:
-  ein Format im Puffer) → nicht erneut senden; sonst erneut (nach einem Neustart samt Kopf).
+  mit `~JA`-Pause) und Merker erneut, dann die zuletzt gemeldeten restlichen Exemplare (`withQuantity`) –
+  auch ohne vorherigen Fehler; meldet der Drucker den Merker nicht → nichts wiederholen, Ereignis
+  `uncertain(labels:)` und `PacedJobResult.uncertain`. Beim Senden abgebrochen: Teilformat → `~JX`; liegt
+  das Format vollständig im Drucker → nicht erneut senden; sonst erneut (nach einem Neustart samt Kopf).
 * **App:** `PrinterSession.transmitPrintJob` (für `printImages`, `printZPL`, `reprint`, Etikettendruck
   direkt) – Aufträge eines Druckers nacheinander, `printJob: PrintJobProgress?` für den Hinweis
   `PrintJobBanner` („Etikett 37 von 50“, „Papier leer – neue Etikettenrolle einlegen. Der Druck geht danach
@@ -1096,12 +1087,8 @@ extension PrinterClient {
 
 `VirtualPrinter` simuliert dafür einen echten Drucker: `setPrintTime(_:)` (bzw. SGD
 `labelwerk.simulation.print_time_ms`) druckt Exemplar für Exemplar mit Druckzeit – `~HS` meldet dann noch
-nicht begonnene Formate (`formats in receive buffer`) und die restlichen Exemplare des druckenden Formats
-(`labels remaining`, ein noch nicht begonnenes zählt nur als Format im Puffer); ohne Druckzeit wird wie
-bisher sofort gedruckt. Wie im Abreißmodus zählt `tearOffAdvances`/`tearOffAdvanceAfter` die Vorschübe an
-die Abreißkante (nach dem letzten Exemplar eines Formats lag kein weiteres im Puffer),
-`maxWaitingFormats` die höchste Zahl wartender Formate hinter einem druckenden; `setQuantityPauses(true)`
-simuliert die gewollten Pausen aus `^PQq,p,0,N` (`programmedPauses`). `scheduleFault(_:afterLabels:clearAfter:pauseAfterRecovery:)`
+nicht begonnene Formate (`formats in receive buffer`) und alle ausstehenden Exemplare (`labels remaining`);
+ohne Druckzeit wird wie bisher sofort gedruckt. `scheduleFault(_:afterLabels:clearAfter:pauseAfterRecovery:)`
 (`Fault`: `mediaOut`, `ribbonOut`, `headOpen`, `paused`) unterbricht nach N Exemplaren das nächste mitten im
 Druck; `^JZY` (Standard der Firmware, `setReprintAfterError(_:)`, `reprintsAfterError`) druckt es danach
 erneut, `^JZN` verliert es (`spoiledLabels`). Eine Pause lässt das laufende Exemplar fertig drucken.
@@ -1115,17 +1102,15 @@ verwerfen alle wartenden Formate; ein Neustart (`restartDevice`, `~JR`) leert au
 (Klebestreifen, dünnes Farbband). Meldet der Drucker „Papier leer“ oder „Farbband leer“ – auch ein
 Medienfehler, der von selbst verschwindet (Klebestelle mitten in der Rolle) –, merken sich App
 (`PacedJobSender`) und CUPS-Backend (§10) die letzten `N` **vor** dem Fehler fertigen Etiketten. Nach dem
-Beheben druckt der Drucker zuerst das unterbrochene Etikett erneut (`^JZY`, gehört nicht zu den `N`) und
-ein Format, das beim Fehler schon im Puffer wartete (Vorauslauf; es wird nie erneut gesendet), dann
+Beheben druckt der Drucker zuerst das unterbrochene Etikett erneut (`^JZY`, gehört nicht zu den `N`), dann
 folgen die Nachdrucke in Auftragsreihenfolge (je Format mit `^PQ` = Anzahl), dann der Rest des Auftrags;
 endet die Rolle genau mit dem letzten Etikett, kommen die Nachdrucke danach. Nie nach einem Abbruch, nie
 nach „Druckkopf offen“ oder einer Pause allein, nur einmal je Fehler (auch über einen Neustart des
 Druckers hinweg). Fortlaufende Felder (`^SN`/`^SF`) drucken dabei den Startwert ihres Formats. Beide Seiten
 folgen denselben Regeln: Auslöser sind die Merker Papier/Farbband im Status, nicht der vorrangige
-Wartegrund (Kopf offen **und** Papier leer zugleich ⇒ Nachdruck); nachgedruckt wird, sobald alle
-Etiketten bis zum Fehler fertig sind und der Drucker Platz für ein Format hat (auch wenn der Sensor das
-Rollenende erst nach dem fertigen Format meldet), der Rest des Auftrags erst nach dem Senden der
-Nachdrucke; nach dem letzten Format sind zwei störungsfreie Statusmeldungen nötig; überlappende Bereiche
+Wartegrund (Kopf offen **und** Papier leer zugleich ⇒ Nachdruck); nachgedruckt wird, sobald der Drucker
+für das nächste Format bereit ist (auch wenn der Sensor das Rollenende erst nach dem fertigen Format
+meldet); nach dem letzten Format sind zwei störungsfreie Statusmeldungen nötig; überlappende Bereiche
 zweier Fehler werden zusammengefasst; Formate, die nur die Uhr stellen (`^XA^ST…^XZ`), gehen nicht mit.
 
 * **App:** `PacedJobOptions.reprintAfterError` (0…99), `PacedJobPlan.lastLabels(_:of:)` und
@@ -1883,9 +1868,7 @@ nur eine TCP-Verbindung zum Drucker. Gruppe/andere dürfen nicht schreiben (sons
 CUPS sucht Backends nur in `ServerBin/backend` (`/usr/libexec/cups/backend`); `lpadmin -v labelwerk://…`
 lehnt cupsd ab, solange die Datei fehlt – App und `lwctl` verwenden dann `socket://`.
 
-**Geräte-URI:** `labelwerk://host[:port][?mode=stream][&reprint=N][&lookahead=0]` (Port ohne Angabe 9100,
-IPv6 in `[ ]`, Zone `%25`; `lookahead=0` schaltet den Vorauslauf ab – Takt 4; App und `lwctl` schreiben es
-nicht, die Umstellung auf `socket://` und zurück verwirft es).
+**Geräte-URI:** `labelwerk://host[:port][?mode=stream]` (Port ohne Angabe 9100, IPv6 in `[ ]`, Zone `%25`).
 Ohne Argumente (`lpinfo -v`) meldet es nur `network labelwerk "Unknown" "LabelWerk Zebra network printer …"`
 (keine eigene Suche). `argv[0]`/`DEVICE_URI`, `argv[1…5]` wie jedes Backend; ohne `argv[6]` liest es die
 Ausgabe des Filters von stdin (1 Kopie, der Filter erzeugt `^PQ`), mit Datei (Rohaufträge `lp -o raw`) druckt
@@ -1911,25 +1894,15 @@ es `argv[4]` Kopien.
    ~JC`, SGD) gehen sofort hinaus und werden für einen Neustart des Druckers gemerkt; Formate `^XA…^XZ`
    (samt Zeilenende) einzeln. Binärdaten von `^GFB` werden übersprungen (kein Fehltreffer auf „^XZ“). Ein
    Format **druckt**, wenn es `^FO ^FT ^FD ^FV ^GF ^GB ^GC ^GD ^GE ^XG ^XF` und kein `^DF` enthält; Menge aus
-   `^PQ` (ohne: 1). Nicht druckende Formate (`^XA^ST…^XZ`, `^XA^MF…^XZ`, `^XA^JUS^XZ`) und Rohdaten gehen
-   vor dem ersten druckenden Format sofort hinaus, danach unmittelbar vor dem nächsten druckenden Format
-   (zurückgehalten, damit sie nicht zwischen zwei Formaten im Drucker liegen; am Auftragsende erst, wenn
-   alles gedruckt ist).
+   `^PQ` (ohne: 1). Nicht druckende Formate (`^XA^ST…^XZ`, `^XA^MF…^XZ`, `^XA^JUS^XZ`) gehen sofort hinaus.
    Das erste Etikett geht los, sobald es vom Filter vollständig da ist (wie bei `socket`); während des
    Wartens liest das Backend ohne zu blockieren weiter (höchstens 64 MB im Speicher). Bis das Auftragsende
    gelesen ist, meldet es `Etikett n`, danach `Etikett n von N`. Eine Druckdatei (`argv[6]`, Kopien) liest
    es vorab ganz.
-4. **Takt mit Vorauslauf:** Vor jedem druckenden Format fragt es `~HS` ab (alle 200 ms, solange Formate im
-   Drucker sind alle 100 ms – `LW_BACKEND_LOOKAHEAD_POLL_MS`) und sendet das Format, sobald kein Fehler und
-   keine Pause vorliegt und entweder der Drucker leer ist oder das vorige Format zu drucken begonnen hat und
-   keins wartet: höchstens zwei Formate im Drucker (`LWB_LOOKAHEAD` = 2), eins druckt, eins wartet. Grund:
-   Ein Zebra im Abreißmodus schiebt nach dem letzten Etikett eines Formats an die Abreißkante vor, wenn
-   kein weiteres Format im Puffer liegt (für ihn ist dort der Auftrag zu Ende), und zieht vor dem nächsten
-   Etikett zurück (Rückzug „Standard“, `~JS`). Mit nur einem Format im Drucker geschah das bei
-   Einzeletikett-Formaten nach **jedem** Etikett (ZD421t: Vorschub und Rückzug je Etikett, mit `~JSO`
-   verschobene Etiketten); mit dem wartenden Format druckt er durch, Vorschub und Rückzug nur einmal am
-   Auftragsende. Siehe „Vorauslauf“ unten. URI-Option `?lookahead=0`: wie früher immer nur ein Format im
-   Drucker. Am Ende wartet es, bis das letzte Etikett gedruckt ist (mit Nachdruck zwei „leer“-Antworten).
+4. **Takt:** Vor jedem druckenden Format fragt es `~HS` ab (alle 200 ms), bis `formats in receive buffer` = 0,
+   `labels remaining in batch` = 0 und kein Fehler – erst dann folgt das Format. So liegt nie mehr als ein
+   Format im Drucker. Nach dem Senden zählt „leer“ erst nach zwei Abfragen (der Drucker hat das Format evtl.
+   noch nicht gezählt). Am Ende wartet es ebenso, bis das letzte Etikett gedruckt ist.
 5. **Fehler:** Papier leer → `STATE: +media-empty-error`, Farbband leer (nur bei Thermotransfer, Feld `q`)
    → `+marker-supply-empty-error`, Druckkopf offen → `+cover-open-error`, Pause → `+other-warning` (nicht
    `paused`: damit hielte cupsd die ganze Warteschlange an), je mit deutscher `INFO:`-Meldung
@@ -1954,12 +1927,12 @@ es `argv[4]` Kopien.
 
    Behalten: nichts erneut senden – was der Drucker inzwischen gedruckt hat (z. B. die Rolle wurde
    eingelegt, während das WLAN weg war), zählt, sobald `~HS` leer meldet. Neu gestartet: Steuerzeichen
-   des Auftragsanfangs, Auftragskopf (mit `~JA`-Pause), Steuerzeichen des ersten offenen Formats, `^JZY`,
-   Merker, dann das druckende Format mit den **restlichen** Etiketten (`^PQ` = zuletzt gemeldete
-   Restetiketten) und das wartende ganz (Vorauslauf, s. u.) – ebenso, wenn der Drucker mitten in einer
-   Menge ohne Fehler aus- und eingeschaltet wurde (wird er genau zwischen zwei Abfragen ausgeschaltet, kann
-   ein Etikett doppelt kommen, nie eines fehlen). Beim Senden abgebrochen und das Format liegt nicht
-   vollständig im Drucker: erneut senden (nach einem Neustart samt Kopf). Nicht prüfbar: nichts automatisch wiederholen, `WARNING: … Möglicherweise fehlen bis zu n
+   des Auftragsanfangs, Auftragskopf (mit `~JA`-Pause), Steuerzeichen des offenen Formats, `^JZY`, Merker
+   und das offene Format mit den **restlichen** Etiketten (`^PQ` = zuletzt gemeldete Restetiketten) –
+   ebenso, wenn der Drucker mitten in einer Menge ohne Fehler aus- und eingeschaltet wurde (wird er genau
+   zwischen zwei Abfragen ausgeschaltet, kann ein Etikett doppelt kommen, nie eines fehlen). Beim Senden
+   abgebrochen und das Format liegt nicht vollständig im Drucker: erneut senden (nach einem Neustart samt
+   Kopf). Nicht prüfbar: nichts automatisch wiederholen, `WARNING: … Möglicherweise fehlen bis zu n
    Etikett(en); bitte nachzählen.` und am Ende statt „Alle … gedruckt“ eine WARNING mit der Zahl.
    Nie `CUPS_BACKEND_RETRY` nach dem ersten gesendeten Etikett (CUPS wiederholte sonst den ganzen
    Auftrag); nur bei erschöpften Versuchen vor jedem Senden (Testgrenze `LW_BACKEND_RECONNECT_LIMIT`).
@@ -1968,11 +1941,10 @@ es `argv[4]` Kopien.
    Download): Bricht die Verbindung ab, nachdem Auftragsdaten gesendet wurden, endet der Auftrag mit
    `ERROR` und Exitcode 1 wie bei `socket` – was davon ankam, lässt sich nicht feststellen; alles erneut
    zu senden druckte das Angekommene doppelt. Nur ohne gesendete Daten wird neu verbunden.
-8. **Abbrechen** (SIGTERM): `STATE`-Meldungen zurücksetzen, `<~>JA` leert den Druckerpuffer (auch das
-   wartende Format), Ende mit 0.
+8. **Abbrechen** (SIGTERM): `STATE`-Meldungen zurücksetzen, `<~>JA` leert den Druckerpuffer (auch einen
+   wartenden Auftrag), Ende mit 0.
 9. **Downloads** (`~DG ~DY ~DB ~DS ~DT ~DU ~DN`) und Binärdaten außerhalb von `^GFB` (Bytes < 0x09 bzw.
-   0x0E…0x1F, z. B. Firmware): Das Backend wartet, bis alles Gesendete gedruckt ist, dann ab dort am
-   Stück – nie eine `~HS`-Abfrage mitten in den Daten.
+   0x0E…0x1F, z. B. Firmware): ab dort am Stück – nie eine `~HS`-Abfrage mitten in den Daten.
 10. **Nachdruck** nach Papier- oder Farbbandende (§7b „Nachdruck …“, nur getaktet): Zahl aus der
     Auftragsoption `lwReprintAfterError=N` – so kommt der Warteschlangen-Standard
     `lwReprintAfterError-default` an, Name ohne Groß-/Kleinschreibung (`cupsGetOption`), `Custom.N`,
@@ -1998,64 +1970,19 @@ es `argv[4]` Kopien.
     Backend nur `DEBUG: Druckjournal nicht geschrieben: …` – der Druck läuft unverändert, nur
     „Nachdrucken“ kennt den Auftrag dann nicht (Aufträge aus LabelWerk selbst stehen im Journal der App).
 
-**Vorauslauf** (`lwb_flights_apply`/`lwb_flights_slot`/`lwb_flight_printed` in `lwb_core.c`, unter Linux
-getestet; dieselbe Logik in der App: `PacedFlightState`, §7b). Grundlage ist `~HS` (Zebra ZPL Programming
-Guide, `~HS`): Zeile 1 Feld „number of formats in receive buffer“ – empfangene, noch nicht begonnene
-Formate –, Zeile 2 Feld „number of labels remaining in batch“ – Rest der Menge, die gerade gedruckt wird
-(das unterbrochene Etikett zählt mit). Annahme (wie schon zuvor beim Fortschritt): Ein Format verlässt den
-Puffer, wenn es zu drucken beginnt. Zebra beschreibt den Rückzug im Abreißmodus so, dass nur das erste
-Etikett eines Stapels zurückgezogen wird und der Drucker den Rückzug nach einem Etikett durchführt, wenn
-er das nächste Format noch nicht kennt (Zebra-Knowledge-Base „Backfeed on ZPL printers“, `~JS`/`^XB` im
-ZPL Programming Guide) – deshalb muss das nächste Format im Puffer liegen, bevor das aktuelle fertig ist.
-Je Format im Drucker merkt sich das Backend Menge, zuletzt gemeldeten Rest und ob es gezählt wurde
-(`queued`), begonnen hat (`started`) bzw. gerade gesendet wurde (`fresh`: evtl. noch nicht gezählt –
-ersetzt das frühere „zweimal leer“):
-
-* Ein Format: Puffer > 0 → wartet; Puffer 0 und Rest > 0 → druckt (Rest = sein Rest); beides 0 → fertig
-  (gerade gesendet: erst bei der nächsten Antwort).
-* Zwei (das ältere druckt): Puffer > 0 → das jüngere wartet, Rest gehört dem älteren (Rest 0 → das ältere
-  ist fertig); Puffer 0 und Rest > 0 → das jüngere hat begonnen und das ältere ist fertig (sicher, wenn das
-  jüngere schon gezählt war, nicht mehr frisch ist oder der Rest größer als der des älteren ist); beides 0
-  → beide fertig (das jüngere erst, wenn es gezählt bzw. nicht mehr frisch ist).
-* Platz für ein weiteres: kein Format im Drucker und Drucker leer, oder ein Format, das druckt, und keins
-  wartet – nie bei Fehler oder Pause (auch einer gewollten nach `^PQq,p,0,N`).
-
-Fertige Formate zählen in Auftragsreihenfolge (`labels_done`, Fortschritt, gemerkte Formate für den
-Nachdruck, Druckjournal unverändert). **Fehler:** Bei Papier leer usw. sendet das Backend nichts mehr; das
-druckende und das wartende Format bleiben im Drucker und drucken nach dem Beheben – nie erneut gesendet.
-**Nachdruck:** beginnt erst, wenn alle Etiketten bis zum Fehler fertig sind (kein Format im Drucker
-enthält noch Etiketten davor) und kein Nachdruck mehr im Drucker ist – ein beim Fehler wartendes Format
-druckt also davor; die Nachdruck-Formate gehen ebenfalls mit Vorauslauf hinaus, danach der Rest des
-Auftrags. **Gewollte Pausen** (`^PQq,p,0,N`): Während der Pause wartet das nächste Format schon im Puffer;
-nichts wird erneut gesendet, kein `~PS`. **Neustart** mit zwei Formaten im Drucker: Vom druckenden zählt,
-was zuletzt als gedruckt gemeldet war (Menge − letzter Rest), sein Rest geht über `lwb_pq_for_resend`
-(an Pausen-/Schnittgrenzen geteilt) und das wartende ganz erneut hinaus – in Auftragsreihenfolge und vor
-noch nicht gesendeten Wiederholungen. Beim Senden des jüngeren abgebrochen: angekommen, wenn kein
-Teilformat verworfen wurde und der Drucker ein Format im Puffer meldet (allein im Drucker: Formate oder
-Restetiketten). Nicht prüfbar: WARNING mit dem Rest beider Formate. Bekannte Grenze wie zuvor: Etiketten,
-die zwischen der letzten Abfrage und dem Ausschalten gedruckt wurden, kommen nach dem Neustart doppelt,
-nie fehlen welche. Sehr kurze Etiketten (Druckzeit unter dem Abfrageabstand plus Laufzeit) können vor dem
-nächsten Format fertig sein – dann bleibt es beim früheren Verhalten für dieses Etikett.
-
-Zeiten für Tests: `LW_BACKEND_POLL_MS`, `LW_BACKEND_LOOKAHEAD_POLL_MS`, `LW_BACKEND_ERROR_POLL_MS`, `LW_BACKEND_REPLY_TIMEOUT_MS`,
+Zeiten für Tests: `LW_BACKEND_POLL_MS`, `LW_BACKEND_ERROR_POLL_MS`, `LW_BACKEND_REPLY_TIMEOUT_MS`,
 `LW_BACKEND_STALL_MS` (30 s ohne Antwort → Verbindung neu), `LW_BACKEND_RECONNECT_MS`/`_MAX_MS`/`_LIMIT`,
 `LW_BACKEND_CONNECT_TIMEOUT_MS`, `LW_BACKEND_CANCEL_DELAY_MS` (nach `~JX` bzw. dem `~JA` beim Abbruch),
 `LW_BACKEND_SNDBUF` (Sendepuffer, für den Abbruch mitten im Senden).
 
 **Tests:** `tests/run_backend_e2e.py` startet das echte Backend gegen einen nachgebildeten Zebra-Drucker
-(`tests/fake_zebra.py`: TCP-Server mit `~HS`, Empfangspuffer, Druckzeit je Etikett, Vorschub an die
-Abreißkante, wenn nach einem Format keins im Puffer liegt (`tear_off_advances`, `advance_after`), höchste Zahl
-wartender Formate (`max_waiting`), `^PQ`, `~JA` (verwirft
+(`tests/fake_zebra.py`: TCP-Server mit `~HS`, Empfangspuffer, Druckzeit je Etikett, `^PQ`, `~JA` (verwirft
 auch noch nicht bearbeitete Formate davor), `~PS`, `^JZY/N` – ohne `^JZY` geht das unterbrochene Etikett
 verloren –, nicht druckende Formate erst nach einer Bearbeitungszeit und nicht bei Fehler/Pause, `~DG`/
 `^HW`/`^ID` mit RAM-Laufwerk `R:`, Papier leer/Farbband leer/Kopf offen/Pause nach N Etiketten, behoben nach
 M s, Aus- und Einschalten (auch ohne Fehler), nur die Netzverbindung weg, langsamer Empfang, stumm, ohne
 `^HW`, anfangs nicht erreichbar) und prüft:
-jedes Etikett genau einmal (auch `^PQ` > 1), höchstens zwei Formate im Drucker und eins wartend, 25
-Einzeletikett-Formate mit genau einem Vorschub (am Ende, auch mit `^ST`-Formaten dazwischen), `?lookahead=0`
-(Vorschub je Etikett), Papier leer mit wartendem Format und Nachdruck (wartendes zuerst, nichts doppelt
-gesendet), Neustart mit zwei Formaten im Drucker (Rest + wartendes ganz), gewollte Pause alle 10 mit
-Einzeletikett-Formaten (Pausen nur nach 10 und 20), Ende erst nach
+jedes Etikett genau einmal (auch `^PQ` > 1), nie mehr als ein druckendes Format im Drucker, Ende erst nach
 dem letzten Etikett, `STATE` gesetzt und zurückgesetzt, Fortsetzen nach allen vier Fehlern, `~PS` nur nach
 einem Fehler, Neustart des Druckers, Abbruch mit `~JA` (auch im Fehlerzustand), Senden am Stück (keine
 `~HS`-Antwort, EPL, `lwResumeOnError=False`, `?mode=stream` – als Gegenprobe mit verlorenem Etikett),

@@ -215,8 +215,7 @@ struct VirtualPrinterTests {
         let status = try HostStatusParser.parse(Data(try await KitTestSupport.exchange(printer, "~HS").utf8))
         #expect(status.paused)
         #expect(status.formatsInReceiveBuffer == 1)
-        // Noch nicht begonnen: zählt nur als Format im Puffer, nicht als Restetiketten.
-        #expect(status.labelsRemainingInBatch == 0)
+        #expect(status.labelsRemainingInBatch == 3)
         _ = try await KitTestSupport.exchange(printer, "~PS")
         #expect(await printer.renderedLabels.count == 1)
         #expect(await printer.pendingLabels.isEmpty)

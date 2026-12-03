@@ -108,16 +108,6 @@ private enum Paced {
         (1...labels).flatMap { index in Array(repeating: "\(prefix)\(index)", count: quantity) }
     }
 
-    /// Reihenfolgen eines Nachdrucks: direkt nach dem unterbrochenen Etikett oder – mit Vorauslauf wartete
-    /// das nächste Format beim Fehler schon im Puffer und druckt davor – nach diesem.
-    static func reprintOrders(_ before: [String], reprint: [String], after: [String]) -> [[String]] {
-        var orders = [before + reprint + after]
-        if let next = after.first, !reprint.isEmpty {
-            orders.append(before + [next] + reprint + Array(after.dropFirst()))
-        }
-        return orders
-    }
-
     /// Wartet (höchstens `seconds`), bis `condition` erfüllt ist.
     static func waitUntil(_ seconds: Double = 5, _ condition: () async -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
@@ -294,8 +284,8 @@ struct VirtualPrinterEngineTests {
         _ = try await KitTestSupport.exchange(printer, "^XA^FO0,0^FDA^FS^PQ3^XZ^XA^FO0,0^FDB^FS^XZ")
         let status = try HostStatusParser.parse(Data(try await KitTestSupport.exchange(printer, "~HS").utf8))
         #expect(status.formatsInReceiveBuffer == 1)       // B wartet, A wird gedruckt
-        // Restexemplare der laufenden Menge (3 × A, nicht B; unter Last kann das erste A schon fertig sein).
-        #expect((2...3).contains(status.labelsRemainingInBatch))
+        // 3 × A + 1 × B (unter Last kann das erste A schon fertig sein).
+        #expect((3...4).contains(status.labelsRemainingInBatch))
         #expect(await Paced.waitUntil { await printer.printLog == ["A", "A", "A", "B"] })
         let idle = try HostStatusParser.parse(Data(try await KitTestSupport.exchange(printer, "~HS").utf8))
         #expect(!idle.isBusy)
@@ -345,7 +335,7 @@ struct PacedJobSenderTests {
         return (printer, client)
     }
 
-    @Test("Ohne Störung: jedes Etikett genau einmal, höchstens eins druckt und eins wartet")
+    @Test("Ohne Störung: jedes Etikett genau einmal, höchstens ein Format im Drucker")
     func plainRun() async throws {
         let (printer, client) = try await makeTimedPrinter()
         let log = EventLog()
@@ -359,7 +349,6 @@ struct PacedJobSenderTests {
         #expect(log.progress == Array(0...6))
         let received = String(decoding: await printer.receivedData, as: UTF8.self)
         #expect(received.contains("~JA\n~SD15\n^XA^JZY^XZ\n"))
-        #expect(await printer.maxWaitingFormats <= 1)
     }
 
     @Test("Papier, Farbband, Druckkopf: Auftrag wartet und druckt danach jedes Etikett genau einmal",
@@ -767,8 +756,7 @@ struct PacedJobReprintTests {
             .send(Paced.job(labels: 8), onEvent: log.append)
         #expect(result.printed == 8)
         #expect(result.reprinted == 1)
-        #expect(Paced.reprintOrders(["L1", "L2", "L3", "L4"], reprint: ["L3"], after: ["L5", "L6", "L7", "L8"])
-            .contains(await printer.printLog))
+        #expect(await printer.printLog == ["L1", "L2", "L3", "L4", "L3", "L5", "L6", "L7", "L8"])
         #expect(log.reprintEvents == [.reprintSuggested(labels: [3], completed: 3, cause: .mediaOut), .reprinting(index: 1, total: 1),
                                       .reprinted(labels: 1)])
         // Der Fortschritt des Auftrags zählt Nachdrucke nicht mit.
@@ -783,8 +771,7 @@ struct PacedJobReprintTests {
         let result = try await PacedJobSender(client: client, options: options(reprint: 2))
             .send(Paced.job(labels: 6), onEvent: log.append)
         #expect(result.reprinted == 2)
-        #expect(Paced.reprintOrders(["L1", "L2", "L3", "L4", "L5"], reprint: ["L3", "L4"], after: ["L6"])
-            .contains(await printer.printLog))
+        #expect(await printer.printLog == ["L1", "L2", "L3", "L4", "L5", "L3", "L4", "L6"])
         #expect(log.contains { $0 == .reprinting(index: 1, total: 2) })
         #expect(log.contains { $0 == .reprinting(index: 2, total: 2) })
     }
@@ -796,7 +783,7 @@ struct PacedJobReprintTests {
         let result = try await PacedJobSender(client: client, options: options(reprint: 3))
             .send(Paced.job(labels: 3), onEvent: { _ in })
         #expect(result.reprinted == 1)
-        #expect(Paced.reprintOrders(["L1", "L2"], reprint: ["L1"], after: ["L3"]).contains(await printer.printLog))
+        #expect(await printer.printLog == ["L1", "L2", "L1", "L3"])
 
         let (second, secondClient) = try await makeTimedPrinter()
         await second.scheduleFault(.mediaOut, afterLabels: 0, clearAfter: .milliseconds(100))
@@ -847,7 +834,7 @@ struct PacedJobReprintTests {
         let result = try await PacedJobSender(client: client, options: options(reprint: 1))
             .send(Paced.job(labels: 4), onEvent: log.append)
         #expect(result.reprinted == 1)
-        #expect(Paced.reprintOrders(["L1", "L2"], reprint: ["L2"], after: ["L3", "L4"]).contains(await printer.printLog))
+        #expect(await printer.printLog == ["L1", "L2", "L2", "L3", "L4"])
         #expect(log.reprintEvents.filter { if case .reprinted = $0 { return true } else { return false } }.count == 1)
     }
 
@@ -867,8 +854,7 @@ struct PacedJobReprintTests {
             await printer.setMediaOut(false)
             let result = try await job.value
             #expect(result.reprinted == selection.count)
-            #expect(Paced.reprintOrders(["L1", "L2", "L3", "L4"], reprint: selection.map { "L\($0)" }, after: ["L5"])
-                .contains(await printer.printLog))
+            #expect(await printer.printLog == ["L1", "L2", "L3", "L4"] + selection.map { "L\($0)" } + ["L5"])
             #expect(choice.selection == nil)
         }
     }
@@ -979,14 +965,9 @@ struct PacedJobReprintParityTests {
         let printer = try await KitTestSupport.makePrinter()
         await printer.setPrintTime(.milliseconds(8))
         await printer.setReprintAfterError(false)
-        // Die erste Abfrage nach dem fertigen Format meldet „Papier leer“ (zugleich „fertig“).
-        let connection = SensorDelayConnection(printer: printer, afterLog: 2, nth: 1)
+        let connection = SensorDelayConnection(printer: printer, afterLog: 2, nth: 2)
         let client = await KitTestSupport.makeClient(connection)
-        // Ohne Vorauslauf: Nur dann ist der Drucker nach dem 2. Etikett leer (mit Vorauslauf wartet L3
-        // schon im Puffer, und ein Papierende danach unterbricht L3 – wie oben).
-        var options = options(reprint: 1)
-        options.lookahead = false
-        let result = try await PacedJobSender(client: client, options: options)
+        let result = try await PacedJobSender(client: client, options: options(reprint: 1))
             .send(Paced.job(labels: 4), onEvent: { _ in })
         #expect(await connection.fired)
         #expect(result.reprinted == 1)
@@ -1081,227 +1062,5 @@ struct PacedJobReprintParityTests {
                                                                    timeZone: utc)), as: UTF8.self)
         #expect(fresh.contains("^XA^ST01,01,1970,00,00,00,M^XZ\n"))
         #expect(fresh.components(separatedBy: "^ST").count == 2)
-    }
-}
-
-// MARK: - Vorauslauf
-
-@Suite("PacedJobSender – Vorauslauf (eins druckt, eins wartet)")
-struct PacedJobLookaheadTests {
-
-    private func makeTimedPrinter(printTime: Duration) async throws -> (VirtualPrinter, PrinterClient) {
-        let printer = try await KitTestSupport.makePrinter()
-        await printer.setPrintTime(printTime)
-        await printer.setReprintAfterError(false)
-        let client = await KitTestSupport.makeClient(printer)
-        return (printer, client)
-    }
-
-    private func status(_ formats: Int, _ remaining: Int) -> HostStatus {
-        var status = HostStatus()
-        status.formatsInReceiveBuffer = formats
-        status.labelsRemainingInBatch = remaining
-        return status
-    }
-
-    private func sent(_ quantity: Int, started: Bool = false, remaining: Int? = nil) -> PacedFlightState {
-        var state = PacedFlightState(quantity: quantity)
-        if started {
-            state.started = true
-            state.fresh = false
-        }
-        if let remaining { state.remaining = remaining }
-        return state
-    }
-
-    @Test("Formate im Drucker aus ~HS – wie lwb_flights_apply/_slot im CUPS-Backend")
-    func flightStates() {
-        // Ein Format, noch nicht gezählt: erst die zweite „leer“-Antwort zählt es als fertig.
-        var one = [sent(1)]
-        #expect(PacedFlightState.apply(&one, status: status(0, 0)) == 0)
-        #expect(!one[0].fresh)
-        #expect(PacedFlightState.apply(&one, status: status(0, 0)) == 1)
-
-        // Wartet, beginnt, druckt: Platz für das nächste, sobald es druckt und nichts wartet.
-        var batch = [sent(3)]
-        #expect(PacedFlightState.apply(&batch, status: status(1, 0)) == 0)
-        #expect(batch[0].queued && !batch[0].started)
-        #expect(!PacedFlightState.slot(batch, status: status(1, 0)))
-        #expect(PacedFlightState.apply(&batch, status: status(0, 3)) == 0)
-        #expect(batch[0].started && batch[0].printed == 0)
-        #expect(PacedFlightState.slot(batch, status: status(0, 3)))
-        #expect(PacedFlightState.apply(&batch, status: status(0, 2)) == 0)
-        #expect(batch[0].printed == 1)
-        #expect(PacedFlightState.slot([], status: status(0, 0)))
-        #expect(!PacedFlightState.slot([], status: status(1, 0)))
-
-        // Zwei: das jüngere wartet, dann beginnt es – das ältere ist fertig; zwei sind voll.
-        var two = [sent(1, started: true), sent(1)]
-        #expect(!PacedFlightState.slot(two, status: status(1, 1)))
-        #expect(PacedFlightState.apply(&two, status: status(1, 1)) == 0)
-        #expect(two[1].queued && !two[1].fresh)
-        #expect(PacedFlightState.apply(&two, status: status(0, 1)) == 1)
-        #expect(two[1].started && two[1].remaining == 1)
-
-        // Das jüngere gleich nach dem Senden „Puffer leer, Rest 1“: erst die nächste Antwort entscheidet.
-        var fresh = [sent(1, started: true), sent(1)]
-        #expect(PacedFlightState.apply(&fresh, status: status(0, 1)) == 0)
-        #expect(!fresh[1].started && !fresh[1].fresh)
-        #expect(PacedFlightState.apply(&fresh, status: status(0, 1)) == 1)
-
-        // Rest größer als der des älteren: das jüngere (^PQ5) hat sicher begonnen.
-        var larger = [sent(2, started: true, remaining: 1), sent(5)]
-        #expect(PacedFlightState.apply(&larger, status: status(0, 5)) == 1)
-        #expect(larger[1].started && larger[1].remaining == 5)
-
-        // Beide fertig: mit gezähltem jüngeren sofort, mit frischem erst eine Antwort später.
-        var queuedTail = sent(1)
-        queuedTail.queued = true
-        queuedTail.fresh = false
-        var both = [sent(1, started: true), queuedTail]
-        #expect(PacedFlightState.apply(&both, status: status(0, 0)) == 2)
-        var freshTail = [sent(1, started: true), sent(1)]
-        #expect(PacedFlightState.apply(&freshTail, status: status(0, 0)) == 1)
-        var rest = [freshTail[1]]
-        #expect(PacedFlightState.apply(&rest, status: status(0, 0)) == 1)
-
-        // Papier leer mitten im älteren (^PQ5, 2 fertig), das jüngere wartet: nichts fertig, 2 gedruckt.
-        var fault = [sent(5, started: true, remaining: 4), sent(1)]
-        var paperOut = status(1, 3)
-        paperOut.paperOut = true
-        #expect(PacedFlightState.apply(&fault, status: paperOut) == 0)
-        #expect(fault[0].printed == 2 && fault[1].queued)
-        paperOut = status(1, 0)
-        paperOut.paperOut = true
-        #expect(PacedFlightState.apply(&fault, status: paperOut) == 1)
-    }
-
-    @Test("25 Formate mit je einem Etikett: durchgedruckt, ein Vorschub an die Abreißkante (am Ende)")
-    func continuousTearOff() async throws {
-        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(30))
-        let log = EventLog()
-        let result = try await PacedJobSender(client: client, options: Paced.options)
-            .send(Paced.job(labels: 25), onEvent: log.append)
-        #expect(result == PacedJobResult(printed: 25, total: 25, paced: true))
-        #expect(await printer.printLog == Paced.expectedLog(labels: 25))
-        #expect(await printer.tearOffAdvanceAfter == [25])
-        #expect(await printer.maxWaitingFormats == 1)
-        #expect(log.progress == Array(0...25))
-    }
-
-    @Test("Vorauslauf aus: immer nur ein Format im Drucker (je Etikett ein Vorschub)")
-    func lookaheadOff() async throws {
-        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(10))
-        var options = Paced.options
-        options.lookahead = false
-        try await PacedJobSender(client: client, options: options).send(Paced.job(labels: 5), onEvent: { _ in })
-        #expect(await printer.printLog == Paced.expectedLog(labels: 5))
-        #expect(await printer.maxWaitingFormats == 0)
-        #expect(await printer.tearOffAdvances == 5)
-    }
-
-    @Test("Papier leer, das nächste Format wartet, 1 nachdrucken: wartendes zuerst, nichts doppelt gesendet")
-    func paperOutWithWaitingFormat() async throws {
-        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(40))
-        await printer.scheduleFault(.mediaOut, afterLabels: 5, clearAfter: .milliseconds(150))
-        var options = Paced.options
-        options.reprintAfterError = 1
-        let log = EventLog()
-        let result = try await PacedJobSender(client: client, options: options)
-            .send(Paced.job(labels: 10), onEvent: log.append)
-        #expect(result.printed == 10)
-        #expect(result.reprinted == 1)
-        // L6 unterbrochen (druckt der Drucker mit ^JZY erneut), L7 wartete schon, dann der Nachdruck von L5.
-        #expect(await printer.printLog == ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L5", "L8", "L9", "L10"])
-        #expect(log.reprintEvents == [.reprintSuggested(labels: [5], completed: 5, cause: .mediaOut),
-                                      .reprinting(index: 1, total: 1), .reprinted(labels: 1)])
-        let received = String(decoding: await printer.receivedData, as: UTF8.self)
-        #expect(received.components(separatedBy: "^FDL7^FS").count == 2, "L7 mehrfach gesendet")
-        #expect(received.components(separatedBy: "^FDL6^FS").count == 2, "L6 mehrfach gesendet")
-        #expect(log.progress == log.progress.sorted())
-        #expect(log.progress.last == 10)
-    }
-
-    @Test("Neustart mit zwei Formaten im Drucker: Rest des druckenden und das wartende ganz, nichts doppelt")
-    func powerCycleTwoInFlight() async throws {
-        let printer = try await KitTestSupport.makePrinter()
-        await printer.setPrintTime(.milliseconds(60))
-        await printer.setReprintAfterError(false)
-        let flaky = FlakyConnection(printer: printer)
-        let client = await KitTestSupport.makeClient(flaky)
-        let log = EventLog()
-        let data = Data(("~SD15\n^XA^FO10,10^FDA^FS^PQ6^XZ\n^XA^FO10,10^FDB^FS^PQ3^XZ\n"
-                         + "^XA^FO10,10^FDC^FS^PQ1^XZ\n").utf8)
-        let job = Task {
-            try await PacedJobSender(client: client, options: Paced.options).send(data, onEvent: log.append)
-        }
-        #expect(await Paced.waitUntil {
-            let printed = await printer.printLog.count
-            let waiting = await printer.maxWaitingFormats
-            return printed >= 2 && waiting >= 1
-        })
-        try await Task.sleep(for: .milliseconds(15))   // der Sender hat „4 Restexemplare“ gesehen
-        await flaky.breakConnection()
-        await printer.restartDevice()
-        let result = try await job.value
-        #expect(result.printed == 10)
-        #expect(log.contains { $0 == .resending(labels: 7) })
-        #expect(await printer.printLog == Array(repeating: "A", count: 6) + Array(repeating: "B", count: 3) + ["C"])
-        let received = String(decoding: await printer.receivedData, as: UTF8.self)
-        #expect(received.contains("^FDA^FS^PQ4^XZ"), "Rest von A nicht als ^PQ4 gesendet")
-        #expect(received.components(separatedBy: "^FDB^FS^PQ3^XZ").count == 3, "B nicht genau zweimal gesendet")
-        #expect(received.components(separatedBy: "^FDC^FS").count == 2, "C mehrfach gesendet")
-        #expect(await printer.reprintsAfterError, "^JZY nach dem Neustart nicht erneut gesetzt")
-    }
-
-    @Test("Gewollte Pause alle 10 (^PQ1,1,0,N bei Etikett 10 und 20): Pausen nur dort, kein ~PS")
-    func programmedPausesWithLookahead() async throws {
-        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(30))
-        await printer.setQuantityPauses(true)
-        var text = "~JA\n~SD15\n"
-        for index in 1...25 {
-            let pq = index == 10 || index == 20 ? "^PQ1,1,0,N" : "^PQ1"
-            text += "^XA\n^FO10,10^A0N,30,30^FDL\(index)^FS\n\(pq)\n^XZ\n"
-        }
-        let log = EventLog()
-        let job = Task {
-            try await PacedJobSender(client: client, options: Paced.options).send(Data(text.utf8), onEvent: log.append)
-        }
-        // Bediener: zweimal die Pause-Taste.
-        for _ in 0..<2 {
-            #expect(await Paced.waitUntil { await printer.isPaused })
-            try await Task.sleep(for: .milliseconds(80))
-            await printer.setPaused(false)
-        }
-        let result = try await job.value
-        #expect(result.printed == 25)
-        #expect(await printer.programmedPauses == [10, 20])
-        #expect(await printer.printLog == Paced.expectedLog(labels: 25))
-        #expect(!log.contains { $0 == .resumeSent })
-        #expect(await printer.maxWaitingFormats == 1)
-        #expect(await printer.tearOffAdvanceAfter == [25])
-    }
-
-    @Test("Abbrechen mit wartendem Format: ~JA, danach druckt nichts mehr")
-    func cancelWithWaitingFormat() async throws {
-        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(30))
-        let log = EventLog()
-        let job = Task {
-            try await PacedJobSender(client: client, options: Paced.options).send(Paced.job(labels: 20), onEvent: log.append)
-        }
-        #expect(await Paced.waitUntil {
-            let waiting = await printer.maxWaitingFormats
-            return (log.progress.last ?? 0) >= 2 && waiting >= 1
-        })
-        job.cancel()
-        await #expect(throws: CancellationError.self) { _ = try await job.value }
-        #expect(log.contains { if case .cancelled = $0 { return true } else { return false } })
-        #expect(await Paced.waitUntil { await !printer.isPrintingOrQueued })
-        let printedCount = await printer.printLog.count
-        try await Task.sleep(for: .milliseconds(120))
-        #expect(await printer.printLog.count == printedCount)
-        #expect(printedCount < 20)
-        let received = String(decoding: await printer.receivedData, as: UTF8.self)
-        #expect(received.hasSuffix("~JA"))
     }
 }

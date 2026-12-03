@@ -103,9 +103,7 @@ extension VirtualPrinter {
             printMode: currentPrintMode,
             printWidthMode: 0,
             labelWaitingToBePeeled: false,
-            // Die restlichen Exemplare der Menge, die gerade gedruckt wird (wie das Testgerät des
-            // CUPS-Backends): Ein noch nicht begonnenes Format zählt nur unter „Formate im Puffer“.
-            labelsRemainingInBatch: queued.first(where: \.started)?.remaining ?? 0,
+            labelsRemainingInBatch: queued.reduce(0) { $0 + $1.remaining },
             formatWhileWritingGraphics: true,
             graphicsStoredInMemory: storedFiles.values.filter { $0.bitmap != nil }.count,
             password: "1234",
@@ -231,7 +229,6 @@ extension VirtualPrinter {
         let tokens = ZPLTokenizer.tokenize(text)
         var graphics: [String] = []
         var formats: [String] = []
-        var pauseEvery = 0
         for token in tokens where token.prefix == "^" {
             let parameters = token.parameters.map { $0.trimmingCharacters(in: .whitespaces) }
             func parameter(_ index: Int) -> String { index < parameters.count ? parameters[index] : "" }
@@ -316,14 +313,11 @@ extension VirtualPrinter {
                 graphics.append(parameter(0))
             case "XF":
                 formats.append(parameter(0))
-            case "PQ":
-                // ^PQq,p,r,o: mit p > 0 und o = N Pause nach je p Etiketten und am Ende der Menge.
-                pauseEvery = parameter(3).uppercased() == "Y" ? 0 : max(0, Int(parameter(1)) ?? 0)
             default:
                 break
             }
         }
-        renderAndPrint(text, graphics: graphics, formats: formats, pauseEvery: pauseEvery)
+        renderAndPrint(text, graphics: graphics, formats: formats)
     }
 
     private func applyMediaTracking(_ code: String) {
@@ -417,7 +411,7 @@ extension VirtualPrinter {
 
     /// Rendert ein Format (mit dauerhaften Einstellungen und benötigten gespeicherten Objekten)
     /// und druckt alle entstehenden Etiketten.
-    func renderAndPrint(_ text: String, graphics: [String], formats: [String], pauseEvery: Int = 0) {
+    func renderAndPrint(_ text: String, graphics: [String], formats: [String]) {
         var prefix = "^XA^LS\(intValue("zpl.left_position"))^LT\(intValue("zpl.label_top"))"
         prefix += "^PO\(printInverted ? "I" : "N")^PM\(printMirrored ? "Y" : "N")^XZ\n"
         for name in graphics {
@@ -433,7 +427,7 @@ extension VirtualPrinter {
         let document = interpreter().render(prefix + text)
         let record = Self.printRecord(forFormat: text)
         for label in document.labels {
-            printOrQueue(label, record: record, pauseEvery: pauseEvery)
+            printOrQueue(label, record: record)
         }
     }
 
@@ -447,12 +441,9 @@ extension VirtualPrinter {
     /// Nimmt ein Etikett in die Druckwarteschlange und druckt, sobald der Drucker bereit ist – sofort
     /// (ohne Druckzeit) oder Exemplar für Exemplar mit der eingestellten Druckzeit (``setPrintTime(_:)``,
     /// `VirtualPrinter+Engine.swift`).
-    func printOrQueue(_ label: RenderedLabel, record: String? = nil, pauseEvery: Int = 0) {
+    func printOrQueue(_ label: RenderedLabel, record: String? = nil) {
         queued.append(QueuedFormat(label: label, remaining: max(1, label.quantity),
-                                   record: record ?? Self.printRecord(for: label), pauseEvery: pauseEvery))
-        if queued.contains(where: \.started) {
-            maxWaitingCount = max(maxWaitingCount, queued.filter { !$0.started }.count)
-        }
+                                   record: record ?? Self.printRecord(for: label)))
         flushQueue()
     }
 
