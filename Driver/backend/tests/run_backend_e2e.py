@@ -66,6 +66,9 @@ from fake_zebra import Fault, FakeZebra  # noqa: E402
 FAST_ENV = {
     "LW_BACKEND_POLL_MS": "15",
     "LW_BACKEND_ERROR_POLL_MS": "40",
+    # Zwei „leer“-Antworten für ein nie begonnenes Format mindestens so weit auseinander (länger als die
+    # Vorbereitung RENDER_TIME; am echten Drucker 200 ms).
+    "LW_BACKEND_IDLE_CONFIRM_MS": "60",
     "LW_BACKEND_REPLY_TIMEOUT_MS": "400",
     "LW_BACKEND_STALL_MS": "1500",
     "LW_BACKEND_RECONNECT_MS": "50",
@@ -623,11 +626,24 @@ def test_programmed_pause_power_cycle(ctx: Context) -> None:
         printer.close()
 
 
-def test_continuous_tear_off(ctx: Context) -> None:
+# Drucker, der ein Format nach dem Verlassen des Puffers erst vorbereitet (render_time): ~HS meldet so
+# lange weder Puffer noch Rest – bei Abfragen alle 15 ms zwei Antworten in Folge. Ein Format, das nie als
+# druckend gesehen wurde, gilt erst nach zwei „leer“-Antworten, die LW_BACKEND_IDLE_CONFIRM_MS (60 ms)
+# auseinanderliegen, als fertig.
+RENDER_TIME = 0.03
+
+
+def continuous_tear_off_case(render: bool) -> Callable[[Context], None]:
+    def test(ctx: Context) -> None:
+        run_continuous_tear_off(ctx, render)
+    return test
+
+
+def run_continuous_tear_off(ctx: Context, render: bool) -> None:
     """Fehlerbild ZD421 (Abreißmodus, 25 Einzel-Etiketten-Formate): Mit Vorauslauf liegt zwischen den
     Etiketten immer das nächste Format im Puffer – genau ein Vorschub an die Abreißkante, am
     Auftragsende (früher nach jedem Etikett: Vorschub und Rückzug je Etikett)."""
-    printer = FakeZebra(print_time=0.08)
+    printer = FakeZebra(print_time=0.08, render_time=RENDER_TIME if render else 0.0)
     try:
         job = labels(25)
         run = ctx.run(printer, make_job(job), timeout=40)
@@ -677,15 +693,23 @@ def test_continuous_with_clock_formats(ctx: Context) -> None:
         printer.close()
 
 
-def test_reprint_after_waiting_format(ctx: Context) -> None:
+def reprint_after_waiting_format_case(render: bool) -> Callable[[Context], None]:
+    def test(ctx: Context) -> None:
+        run_reprint_after_waiting_format(ctx, render)
+    return test
+
+
+def run_reprint_after_waiting_format(ctx: Context, render: bool) -> None:
     """Papier leer mitten in Etikett 5, Etikett 6 wartet schon im Puffer (Vorauslauf), Nachdruck 1: Das
     wartende Format bleibt im Drucker und druckt nach dem Beheben (nicht erneut gesendet), danach der
     Nachdruck von Etikett 4 (zuletzt vor dem Fehler fertig), dann der Rest – nichts doppelt, nichts fehlt."""
-    printer = FakeZebra(print_time=0.08, faults=[Fault(after_labels=4, kind="paper", clear_after=0.4)])
+    printer = FakeZebra(print_time=0.08, faults=[Fault(after_labels=4, kind="paper", clear_after=0.4)],
+                        render_time=RENDER_TIME if render else 0.0)
     try:
         job = labels(10)
         run = ctx.run(printer, make_job(job), reprint=1, timeout=30)
         assert_ok(run)
+        check(printer.idle() and len(printer.printed) == 11, f"Auftrag endete vor dem letzten Etikett: {printer.printed}")
         names = [name for name, _ in job]
         expected = names[:5] + ["L006", "L004"] + names[6:]
         check(printer.printed == expected, f"Reihenfolge {printer.printed}, erwartet {expected}")
@@ -704,10 +728,16 @@ def test_reprint_after_waiting_format(ctx: Context) -> None:
         printer.close()
 
 
-def test_power_cycle_two_in_flight(ctx: Context) -> None:
+def power_cycle_two_in_flight_case(render: bool) -> Callable[[Context], None]:
+    def test(ctx: Context) -> None:
+        run_power_cycle_two_in_flight(ctx, render)
+    return test
+
+
+def run_power_cycle_two_in_flight(ctx: Context, render: bool) -> None:
     """Neustart, während A (^PQ6) druckt und B (^PQ3) im Puffer wartet: A ab den zuletzt gemeldeten
     Restetiketten, B ganz erneut – jedes Etikett genau einmal."""
-    printer = FakeZebra(print_time=0.1)
+    printer = FakeZebra(print_time=0.1, render_time=RENDER_TIME if render else 0.0)
     try:
         job = [("A", 6), ("B", 3), ("C", 1)]
         process, _ = ctx.start(printer, make_job(job))
@@ -782,6 +812,98 @@ def test_download_is_streamed(ctx: Context) -> None:
               "Download-Daten verändert")
         check(collections.Counter(printer.printed)["L001"] == 1 and collections.Counter(printer.printed)["L002"] == 1,
               f"Etiketten vor dem Download: {printer.printed}")
+    finally:
+        printer.close()
+
+
+def test_waiting_format_not_counted(ctx: Context) -> None:
+    """Ein Drucker, der das wartende Format nicht unter „Formate im Puffer“ zählt (bereitet es schon vor):
+    Das Backend rät nicht, welches druckt – nie mehr als zwei Formate im Drucker –, erkennt das Verhalten
+    (DEBUG), schaltet den Vorauslauf für den Auftrag ab und zählt so genau, dass ein Neustart danach
+    weder Etiketten auslässt noch doppelt druckt."""
+    printer = FakeZebra(print_time=0.1, counts_waiting=False)
+    try:
+        job = labels(8)
+        process, _ = ctx.start(printer, make_job(job))
+        check(wait_for(lambda: len(printer.printed) >= 4), "Druck nicht begonnen")
+        # Mitten in einem Etikett (das Backend hat es beginnen sehen) aus- und einschalten.
+        check(wait_for(lambda: printer.batch is not None, timeout=3), "kein Etikett in Arbeit")
+        time.sleep(0.04)
+        printer.power_cycle()
+        _, stderr = process.communicate(timeout=30)
+        text = stderr.decode("utf-8", errors="replace")
+        check(process.returncode == 0, f"Exitcode {process.returncode}\n{text[-2000:]}")
+        assert_exactly_once(printer, job)
+        assert_lookahead(printer)
+        check("Drucker zählt das wartende Format nicht im Empfangspuffer" in text,
+              f"Verhalten nicht erkannt:\n{text[-2000:]}")
+        check("Drucker wurde neu gestartet" in text, f"Neustart nicht erkannt:\n{text[-1500:]}")
+    finally:
+        printer.close()
+
+
+def test_waiting_format_not_counted_continuous(ctx: Context) -> None:
+    """Wie eben ohne Neustart: höchstens zwei Formate im Drucker, jedes Etikett genau einmal, das Backend
+    endet erst nach dem letzten Etikett."""
+    printer = FakeZebra(print_time=0.05, counts_waiting=False)
+    try:
+        job = labels(6) + [("Q", 3)]
+        run = ctx.run(printer, make_job(job), timeout=30)
+        assert_ok(run)
+        assert_exactly_once(printer, job)
+        assert_lookahead(printer)
+        check(printer.idle(), "Auftrag endete, bevor der Drucker fertig war")
+        check("Alle 9 Etiketten gedruckt." in run.lines("INFO"), f"Fortschritt: {run.lines('INFO')}")
+    finally:
+        printer.close()
+
+
+def test_reprint_before_late_format(ctx: Context) -> None:
+    """Papier leer mitten in einem Format ^PQ5 (nach 2 Etiketten), Nachdruck 1; das nächste Format kommt
+    vom Filter erst nach dem Fehler: Es war beim Fehler nicht im Drucker und druckt deshalb erst nach dem
+    Nachdruck (§7b: „der Rest des Auftrags erst nach dem Senden der Nachdrucke“)."""
+    printer = FakeZebra(print_time=0.1, faults=[Fault(after_labels=2, kind="paper", clear_after=0.4)])
+    try:
+        job = [("A", 5), ("B", 1), ("C", 1)]
+        data = make_job(job)
+        first_end = data.find(b"^PQ5\n^XZ\n") + len(b"^PQ5\n^XZ\n")
+        process, _ = ctx.start(printer, b"", keep_stdin=True, reprint=1)
+        process.stdin.write(data[:first_end])
+        process.stdin.flush()
+        check(wait_for(lambda: printer.paper_out), "Papier leer nicht eingetreten")
+        time.sleep(0.1)
+        process.stdin.write(data[first_end:])
+        process.stdin.close()
+        process.stdin = None
+        _, stderr = process.communicate(timeout=30)
+        text = stderr.decode("utf-8", errors="replace")
+        check(process.returncode == 0, f"Exitcode {process.returncode}\n{text[-2000:]}")
+        check(printer.printed == ["A"] * 6 + ["B", "C"], f"Reihenfolge {printer.printed}")
+        assert_lookahead(printer)
+    finally:
+        printer.close()
+
+
+def test_net_drop_loses_sent_format(ctx: Context) -> None:
+    """Die Verbindung reißt ab, während L007 unterwegs ist – seine Bytes erreichen den Drucker nie (RST),
+    der Drucker bleibt an. Nach dem Wiederverbinden ist er leer, der Merker da: Ob L007 ankam und schon
+    gedruckt wurde, lässt sich nicht feststellen – das Backend meldet es (WARNING, nachzählen) statt
+    „Alle 10 Etiketten gedruckt“ und sendet nichts doppelt."""
+    printer = FakeZebra(print_time=0.1, lose_format="L007", lose_down=0.8)
+    try:
+        job = labels(10)
+        run = ctx.run(printer, make_job(job), timeout=40)
+        assert_ok(run)
+        counts = collections.Counter(printer.printed)
+        check(all(count <= 1 for count in counts.values()), f"doppelt gedruckt: {printer.printed}")
+        check(counts["L007"] == 0 and len(printer.printed) == 9, f"gedruckt {printer.printed}")
+        warnings = run.lines("WARNING")
+        check(any("ob das zuletzt gesendete Format ankam, lässt sich nicht prüfen" in line and
+                  "bis zu 1 Etikett(en)" in line for line in warnings), f"Warnung fehlt: {warnings}")
+        check(any("bis zu 1 davon" in line and "bitte nachzählen" in line for line in warnings),
+              f"Abschlusswarnung fehlt: {warnings}")
+        check(not any(line.startswith("Alle ") for line in run.lines("INFO")), f"INFO: {run.lines('INFO')}")
+        check("neu gestartet" not in run.stderr, "Neustart vermutet, obwohl nur die Verbindung weg war")
     finally:
         printer.close()
 
@@ -1236,11 +1358,18 @@ TESTS: List[Tuple[str, Callable[[Context], None], bool]] = [
     ("programmed_pause_reprint", test_programmed_pause_reprint, True),
     ("programmed_pause_power_cycle", test_programmed_pause_power_cycle, True),
     ("cut_held_reprint", test_cut_held_reprint, False),
-    ("continuous_tear_off", test_continuous_tear_off, False),
+    ("continuous_tear_off", continuous_tear_off_case(False), False),
+    ("continuous_tear_off_render", continuous_tear_off_case(True), False),
     ("continuous_with_clock_formats", test_continuous_with_clock_formats, False),
     ("lookahead_off", test_lookahead_off, False),
-    ("reprint_after_waiting_format", test_reprint_after_waiting_format, False),
-    ("power_cycle_two_in_flight", test_power_cycle_two_in_flight, False),
+    ("reprint_after_waiting_format", reprint_after_waiting_format_case(False), False),
+    ("reprint_after_waiting_format_render", reprint_after_waiting_format_case(True), False),
+    ("power_cycle_two_in_flight", power_cycle_two_in_flight_case(False), False),
+    ("power_cycle_two_in_flight_render", power_cycle_two_in_flight_case(True), False),
+    ("waiting_format_not_counted", test_waiting_format_not_counted, False),
+    ("waiting_format_not_counted_continuous", test_waiting_format_not_counted_continuous, False),
+    ("reprint_before_late_format", test_reprint_before_late_format, False),
+    ("net_drop_loses_sent_format", test_net_drop_loses_sent_format, False),
     ("quantity_batches", test_quantity_batches, False),
     ("power_cycle", test_power_cycle, True),
     ("cancel", test_cancel, True),

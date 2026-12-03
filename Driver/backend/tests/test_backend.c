@@ -626,29 +626,83 @@ static lwb_flight_state sent(long quantity)
 
 static void test_flights(void)
 {
+    /* Jede Antwort 100 ms nach der vorigen; „leer“ muss 100 ms bestätigt sein (zwei Antworten). */
+    long long clock_ms = 0;
     lwb_host_status s;
     lwb_flight_state f[2];
 
-    /* Ein Format, noch nicht gezählt: erst die zweite „leer“-Antwort zählt es als fertig. */
+    /* Ein Format, noch nicht gezählt: Die erste „leer“-Antwort gilt nicht (frisch), danach braucht es
+     * LWB_IDLE_CONFIRM in Folge (der Drucker könnte es gerade vorbereiten). */
     f[0] = sent(1);
     s = hs(0, 0);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
     CHECK(!f[0].fresh);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 1);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
+
+    /* Die zwei „leer“-Antworten müssen mindestens idle_confirm_ms auseinanderliegen: Antworten alle
+     * 15 ms bei 30 ms Vorbereitung zählen erst die dritte (30 ms nach der ersten). */
+    f[0] = sent(1);
+    f[0].queued = true;
+    f[0].fresh = false;
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 1000, 30), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 1015, 30), 0);
+    CHECK_INT(f[0].idle_seen, 2);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 1030, 30), 1);
+    /* … und ein Rest dazwischen setzt die Zählung zurück. */
+    f[0] = sent(2);
+    f[0].queued = true;
+    f[0].fresh = false;
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 2000, 30), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 2015, 30), 0);
+    s = hs(0, 2);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 2030, 30), 0);
+    CHECK(f[0].started && f[0].idle_seen == 0);
+    /* Selbst mit 0 ms braucht es zwei Antworten. */
+    f[0] = sent(1);
+    f[0].queued = true;
+    f[0].fresh = false;
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 3000, 0), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, 3000, 0), 1);
+
+    /* Im Puffer gesehen, dann „leer“ (vorbereitet: noch kein Rest gemeldet), dann druckt es: Eine
+     * einzelne „leer“-Antwort zählt es nicht als fertig. */
+    f[0] = sent(2);
+    s = hs(1, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    CHECK_INT(f[0].idle_seen, 1);
+    s = hs(0, 2);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    CHECK(f[0].started && f[0].idle_seen == 0);
+    CHECK_INT(lwb_flight_printed(&f[0]), 0);
+    /* Begonnen und Rest 0: fertig (keine zweite Antwort nötig). */
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
+    /* Im Puffer gesehen, dann zweimal „leer“: fertig (zwischen zwei Abfragen ganz gedruckt). */
+    f[0] = sent(1);
+    s = hs(1, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
 
     /* Wartet im Puffer, beginnt, druckt: Platz für das nächste, sobald es druckt und nichts wartet. */
     f[0] = sent(3);
     s = hs(1, 0);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
     CHECK(f[0].queued && !f[0].started);
     CHECK(!lwb_flights_slot(f, 1, &s));
     s = hs(0, 3);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
     CHECK(f[0].started);
     CHECK_INT(lwb_flight_printed(&f[0]), 0);
     CHECK(lwb_flights_slot(f, 1, &s));
     s = hs(0, 2);
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
     CHECK_INT(lwb_flight_printed(&f[0]), 1);
     /* Ohne Format im Drucker: nur ein leerer Drucker gibt Platz. */
     s = hs(0, 0);
@@ -663,24 +717,45 @@ static void test_flights(void)
     f[1] = sent(1);
     s = hs(1, 1);
     CHECK(!lwb_flights_slot(f, 2, &s));
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
     CHECK(f[1].queued && !f[1].fresh);
     s = hs(0, 1);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
     CHECK(f[1].started);
     CHECK_INT(f[1].remaining, 1);
 
-    /* Das jüngere gleich nach dem Senden „Puffer leer, Rest 1“: evtl. noch nicht gezählt und das ältere
-     * (Rest 1) druckt noch – erst die nächste Antwort entscheidet. */
+    /* Das jüngere nie im Puffer gesehen, „Puffer leer, Rest 1“: Ob noch das ältere (Rest 1) druckt oder
+     * schon das jüngere, bleibt offen – auch nach der ersten Antwort (ein Drucker, der das wartende
+     * Format vorbereitet und nicht mehr zählt). Nichts fertig, der Rest des älteren bleibt. */
     f[0] = sent(1);
     f[0].started = true;
     f[0].fresh = false;
     f[1] = sent(1);
     s = hs(0, 1);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
     CHECK(!f[1].started && !f[1].fresh);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
-    CHECK(f[1].started);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
+    CHECK(!f[1].started);
+    CHECK_INT(f[0].remaining, 1);
+    /* Beide fertig: das ältere sofort, das jüngere nach einer weiteren „leer“-Antwort. */
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
+    CHECK_INT(f[1].idle_seen, 1);
+    f[0] = f[1];
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
+
+    /* Wie eben, das ältere druckt noch (Rest fällt 3 → 2): unverändert offen, der Rest des älteren wird
+     * nicht aus einer Antwort übernommen, die auch dem jüngeren gehören kann. */
+    f[0] = sent(3);
+    f[0].started = true;
+    f[0].fresh = false;
+    f[1] = sent(1);
+    s = hs(0, 3);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
+    s = hs(0, 2);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
+    CHECK_INT(f[0].remaining, 3);
+    CHECK(!f[1].started && !f[1].queued);
 
     /* Rest größer als der des älteren: das jüngere (^PQ5) hat sicher begonnen. */
     f[0] = sent(2);
@@ -689,11 +764,12 @@ static void test_flights(void)
     f[0].fresh = false;
     f[1] = sent(5);
     s = hs(0, 5);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
     CHECK(f[1].started);
     CHECK_INT(f[1].remaining, 5);
 
-    /* Beide fertig: mit gezähltem jüngeren sofort, mit frischem erst eine Antwort später. */
+    /* Kein Rest, das jüngere war gezählt: das ältere ist fertig; das jüngere erst mit der nächsten
+     * „leer“-Antwort – dazwischen kann es vorbereitet werden und dann doch noch drucken. */
     f[0] = sent(1);
     f[0].started = true;
     f[0].fresh = false;
@@ -701,11 +777,26 @@ static void test_flights(void)
     f[1].queued = true;
     f[1].fresh = false;
     s = hs(0, 0);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 2);
-    f[1] = sent(1);
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
+    CHECK_INT(f[1].idle_seen, 1);
     f[0] = f[1];
-    CHECK_INT(lwb_flights_apply(f, 1, &s), 1);
+    lwb_flight_state rendering = f[0];
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
+    f[0] = rendering;
+    s = hs(0, 1);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    CHECK(f[0].started && f[0].idle_seen == 0);
+    /* Mit frischem jüngeren: zwei weitere „leer“-Antworten. */
+    f[0] = sent(1);
+    f[0].started = true;
+    f[0].fresh = false;
+    f[1] = sent(1);
+    s = hs(0, 0);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
+    CHECK_INT(f[1].idle_seen, 0);
+    f[0] = f[1];
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 0);
+    CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
 
     /* Papier leer mitten im älteren (^PQ5, 2 fertig), das jüngere wartet: nichts fertig, 2 gedruckt. */
     f[0] = sent(5);
@@ -715,13 +806,13 @@ static void test_flights(void)
     f[1] = sent(1);
     s = hs(1, 3);
     s.paper_out = true;
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 0);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
     CHECK_INT(lwb_flight_printed(&f[0]), 2);
     CHECK(f[1].queued);
     /* Rolle endet genau mit dem älteren: Rest 0, das jüngere wartet – das ältere ist fertig. */
     s = hs(1, 0);
     s.paper_out = true;
-    CHECK_INT(lwb_flights_apply(f, 2, &s), 1);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
 }
 
 /* --- Rahmen ------------------------------------------------------------------------------ */

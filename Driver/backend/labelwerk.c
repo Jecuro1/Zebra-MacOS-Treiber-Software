@@ -27,7 +27,9 @@
  *      mit dem folgenden hinaus. Der Auftrag bleibt in der macOS-Warteschlange, bis das letzte
  *      Etikett gedruckt ist. Das erste Etikett geht los, sobald es vom Filter vollständig da ist;
  *      während des Wartens liest das Backend weiter (Gesamtzahl „Etikett 3 von 50“, sobald das
- *      Auftragsende gelesen ist). URI-Option lookahead=0: wie früher immer nur ein Format im Drucker.
+ *      Auftragsende gelesen ist). URI-Option lookahead=0: wie früher immer nur ein Format im Drucker;
+ *      ebenso für den Rest des Auftrags, wenn der Drucker ein wartendes Format nicht im Puffer zählt
+ *      (check_waiting_counted).
  *   5. Papier leer, Farbband leer (nur Thermotransfer), Druckkopf offen, Pause: CUPS erfährt es
  *      über „STATE: +media-empty-error“ usw. und eine deutsche INFO-Meldung; das Backend fragt alle
  *      2 s nach und setzt fort, sobald der Fehler behoben ist (der Drucker wiederholt das
@@ -40,7 +42,8 @@
  *      (sobald er bereit ist) der Neustart-Merker per ^HW. Behalten: nichts erneut senden – was er
  *      inzwischen gedruckt hat, zählt. Neu gestartet: Auftragskopf, ^JZY, Merker, dann das Format, das
  *      druckte, mit den zuletzt gemeldeten Restetiketten und das wartende ganz (auch ohne vorherigen
- *      Fehler; was davon schon gedruckt war, zählt).
+ *      Fehler; was davon schon gedruckt war, zählt). Zeigt beim Behalten keine Antwort, dass das zuletzt
+ *      vollständig gesendete Format ankam (es kann mit der Verbindung verloren sein): WARNING wie unten.
  *      Meldet der Drucker den Merker nicht: nichts automatisch wiederholen, WARNING mit der Zahl
  *      der möglicherweise fehlenden Etiketten. Beim Senden abgebrochen: ein Teilformat verwirft
  *      ~JX, dann geht das Format erneut hinaus; liegt es vollständig im Drucker, nicht.
@@ -71,7 +74,9 @@
  * braucht (nur TCP zum Drucker).
  *
  * Umgebung nur für Tests: LW_BACKEND_POLL_MS, LW_BACKEND_LOOKAHEAD_POLL_MS (Abfrage, solange Formate im
- * Drucker sind; ohne Angabe 100 ms bzw. LW_BACKEND_POLL_MS, falls kleiner), LW_BACKEND_ERROR_POLL_MS, LW_BACKEND_REPLY_TIMEOUT_MS,
+ * Drucker sind; ohne Angabe 100 ms bzw. LW_BACKEND_POLL_MS, falls kleiner), LW_BACKEND_IDLE_CONFIRM_MS
+ * (Abstand der zwei „leer“-Antworten für ein nie begonnenes Format, ohne Angabe 200 ms),
+ * LW_BACKEND_ERROR_POLL_MS, LW_BACKEND_REPLY_TIMEOUT_MS,
  * LW_BACKEND_STALL_MS, LW_BACKEND_RECONNECT_MS, LW_BACKEND_RECONNECT_MAX_MS,
  * LW_BACKEND_RECONNECT_LIMIT, LW_BACKEND_CONNECT_TIMEOUT_MS, LW_BACKEND_CANCEL_DELAY_MS (Pause nach
  * ~JX bzw. dem ~JA beim Abbruch), LW_BACKEND_SNDBUF (Sendepuffer des Sockets in Byte). LW_JOURNAL_DIR
@@ -255,6 +260,7 @@ typedef struct timing {
     long poll;            /* Abfrage beim Warten auf einen leeren Drucker */
     long lookahead_poll;  /* Abfrage, solange Formate im Drucker sind (Vorauslauf: nächstes rechtzeitig) */
     long error_poll;      /* Abfrage im Fehlerzustand (2 s) */
+    long idle_confirm;    /* „leer“ so lange bestätigt, bis ein nie begonnenes Format als fertig gilt */
     long reply_timeout;   /* Wartezeit auf eine ~HS- bzw. ^HW-Antwort */
     long stall;           /* so lange ohne Antwort → Verbindung gilt als verloren */
     long reconnect;       /* erste Wartezeit vor einem neuen Verbindungsversuch */
@@ -307,6 +313,7 @@ typedef struct flight {
     bool rewrite;
     bool reprint;                  /* Nachdruck (zählt getrennt) */
     bool written;                  /* vollständig an den Drucker übergeben */
+    bool behind;                   /* gesendet, während ein anderes druckendes Format im Drucker war */
     lwb_flight_state st;           /* Menge, Rest, begonnen … (lwb_flights_apply) */
 } flight;
 
@@ -351,6 +358,8 @@ typedef struct job {
     lwb_prefixes held_after;
     bool printing_sent;           /* ein druckendes Format ist gesendet */
     bool lookahead;               /* Vorauslauf (URI-Option lookahead=0 schaltet ihn ab) */
+    long logged_buffer;           /* zuletzt protokollierte ~HS-Felder (DEBUG), −1 = noch keine */
+    long logged_remaining;
 
     long labels_done;
     long labels_total;            /* 0 = unbekannt */
@@ -1343,6 +1352,30 @@ static int resume_after_reconnect(job *j, int verdict, const lwb_host_status *st
     flight *tail = j->flight_count > 0 && !j->flights[j->flight_count - 1].written
                        ? &j->flights[j->flight_count - 1] : NULL;
     size_t written_count = j->flight_count - (tail != NULL ? 1 : 0);
+    /* Über einen Verbindungsabbruch hinweg nicht prüfen, ob der Drucker wartende Formate zählt. */
+    for (size_t k = 0; k < j->flight_count; k++)
+        j->flights[k].behind = false;
+    if (verdict == PRINTER_KEPT && written_count > 0) {
+        /* Das jüngste vollständig übergebene Format, für das noch keine Antwort sein Ankommen zeigte (nie
+         * im Puffer gesehen, nie begonnen): Seine Bytes können mit der Verbindung verloren gegangen sein.
+         * Angekommen ist es nur, wenn die erste Antwort es zeigt – im Puffer, allein im Drucker mit
+         * Restetiketten bzw. hinter einem druckenden mit mehr Restetiketten als jenes. Sonst nicht raten
+         * (erneut senden könnte doppelt drucken): WARNING wie „nicht prüfbar“. */
+        flight *last = &j->flights[written_count - 1];
+        if (!last->st.queued && !last->st.started) {
+            bool shown = status->formats_in_buffer > 0 ||
+                         (written_count == 1 ? status->labels_remaining > 0
+                                             : status->labels_remaining > j->flights[0].st.remaining);
+            if (status->formats_in_buffer > 0)
+                last->st.queued = true;
+            if (!shown) {
+                message("WARNING", "Verbindung zum Drucker unterbrochen – ob das zuletzt gesendete Format "
+                                   "ankam, lässt sich nicht prüfen. Möglicherweise fehlen bis zu %ld "
+                                   "Etikett(en); bitte nachzählen.", last->st.quantity);
+                j->labels_uncertain += last->st.quantity;
+            }
+        }
+    }
     if (verdict == PRINTER_UNKNOWN && written_count > 0) {
         /* Nicht raten: erneut senden könnte doppelt drucken, nicht senden Etiketten auslassen. */
         long missing = 0;
@@ -1367,6 +1400,8 @@ static int resume_after_reconnect(job *j, int verdict, const lwb_host_status *st
     if (arrived) {
         tail->written = true;
         tail->st.fresh = true;
+        if (status->formats_in_buffer > 0)
+            tail->st.queued = true;
         j->prefixes = tail->after;
         return 0;
     }
@@ -1542,6 +1577,8 @@ static int launch(job *j, flight *f, bool from_resend, bool *launched)
     f->st.started = false;
     f->st.queued = false;
     f->st.fresh = false;
+    f->st.idle_seen = 0;
+    f->behind = j->flight_count > 0;
     j->flights[j->flight_count++] = *f;
     lw_buf_init(&f->data);
     *launched = true;
@@ -1596,6 +1633,28 @@ static bool priority_work(const job *j)
     return j->resend_count > 0 || j->reprint_active || reprint_can_start(j);
 }
 
+/*
+ * Vorauslauf setzt voraus, dass der Drucker ein wartendes Format unter „formats in receive buffer“ zählt,
+ * bis es zu drucken beginnt. Wurde ein Format, das hinter einem druckenden gesendet wurde, als begonnen
+ * bzw. fertig erkannt, ohne je im Puffer gesehen worden zu sein, tut dieser Drucker das evtl. nicht (er
+ * bereitet es schon vor) – dann für den Rest des Auftrags immer nur ein Format im Drucker (sicher, aber
+ * mit Vorschub je Format). `states` ist schon ausgewertet, `done` vordere Formate sind fertig.
+ */
+static void check_waiting_counted(job *j, const lwb_flight_state *states, size_t n, size_t done,
+                                  const lwb_host_status *status)
+{
+    for (size_t k = 0; k < n; k++) {
+        const flight *f = &j->flights[k];
+        if (!f->behind || states[k].queued || !(k < done || states[k].started))
+            continue;
+        message("DEBUG", "Drucker zählt das wartende Format nicht im Empfangspuffer (Formate im Puffer %d, "
+                         "Restetiketten %ld) – Vorauslauf für diesen Auftrag aus.",
+                status->formats_in_buffer, status->labels_remaining);
+        j->lookahead = false;
+        return;
+    }
+}
+
 /* Wofür wait_for_slot bzw. ready_for_next wartet. */
 enum {
     WAIT_NEXT = 0,   /* Platz für das nächste Format (Vorauslauf) */
@@ -1633,9 +1692,18 @@ static int wait_for_slot(job *j, int mode)
             continue;
         }
         last_answer = now_ms();
+        if (status.formats_in_buffer != j->logged_buffer || status.labels_remaining != j->logged_remaining) {
+            /* Für die Prüfung am echten Drucker (LogLevel debug): wie er wartende Formate zählt. */
+            message("DEBUG", "~HS: Formate im Puffer %d, Restetiketten %ld (%zu druckende Format(e) gesendet).",
+                    status.formats_in_buffer, status.labels_remaining, j->flight_count);
+            j->logged_buffer = status.formats_in_buffer;
+            j->logged_remaining = status.labels_remaining;
+        }
         lwb_flight_state states[LWB_LOOKAHEAD];
         size_t n = flight_states(j, states);
-        size_t done = lwb_flights_apply(states, n, &status);
+        size_t done = lwb_flights_apply(states, n, &status, now_ms(), j->t.idle_confirm);
+        if (j->lookahead)
+            check_waiting_counted(j, states, n, done, &status);
         for (size_t k = 0; k < n; k++)
             j->flights[k].st = states[k];
         for (size_t k = 0; k < done; k++)
@@ -1648,7 +1716,11 @@ static int wait_for_slot(job *j, int mode)
         idle_streak = idle ? idle_streak + 1 : 0;
         if (mode == WAIT_NEXT || priority_work(j)) {
             n = flight_states(j, states);
-            if (reasons == 0 && (j->lookahead || n == 0) && lwb_flights_slot(states, n, &status))
+            /* Ein Nachdruck ist vorgemerkt, kann aber noch nicht beginnen (das druckende Format enthält
+             * noch Etiketten vor dem Fehler): kein weiteres Format des Auftrags davor – was beim Fehler
+             * noch nicht im Drucker war, druckt erst nach dem Nachdruck. */
+            bool hold = !priority_work(j) && j->pending_count > 0;
+            if (!hold && reasons == 0 && (j->lookahead || n == 0) && lwb_flights_slot(states, n, &status))
                 return 0;
         } else {
             /* Am Auftragsende mit Nachdruck zweimal „leer“ verlangen: Endet die Rolle genau mit dem
@@ -1989,6 +2061,8 @@ int main(int argc, char *argv[])
 
     job j;
     memset(&j, 0, sizeof(j));
+    j.logged_buffer = -1;
+    j.logged_remaining = -1;
     j.fd = -1;
     lw_buf_init(&j.rx);
     lw_buf_init(&j.prologue);
@@ -1997,6 +2071,7 @@ int main(int argc, char *argv[])
     j.t.poll = env_ms("LW_BACKEND_POLL_MS", 200, 1);
     j.t.lookahead_poll = env_ms("LW_BACKEND_LOOKAHEAD_POLL_MS", j.t.poll < 100 ? j.t.poll : 100, 1);
     j.t.error_poll = env_ms("LW_BACKEND_ERROR_POLL_MS", 2000, 1);
+    j.t.idle_confirm = env_ms("LW_BACKEND_IDLE_CONFIRM_MS", LWB_IDLE_CONFIRM_MS, 0);
     j.t.reply_timeout = env_ms("LW_BACKEND_REPLY_TIMEOUT_MS", 5000, 10);
     j.t.stall = env_ms("LW_BACKEND_STALL_MS", 30000, 10);
     j.t.reconnect = env_ms("LW_BACKEND_RECONNECT_MS", 1000, 1);

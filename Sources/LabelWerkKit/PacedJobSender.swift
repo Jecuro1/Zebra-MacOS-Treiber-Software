@@ -41,13 +41,19 @@ public struct PacedJobOptions: Sendable, Hashable {
     /// Abfrageabstand, solange Formate im Drucker sind (höchstens ``pollInterval``): Das nächste Format
     /// muss ankommen, bevor das druckende fertig ist.
     public var lookaheadPollInterval: Duration
+    /// Ein Format, das nie als druckend gesehen wurde, gilt erst als fertig, wenn zwei `~HS`-Antworten
+    /// „Puffer leer, kein Rest“ in Folge mindestens so weit auseinanderliegen: Dazwischen kann der Drucker
+    /// es noch vorbereiten (aus dem Puffer genommen, Rest noch nicht gemeldet). Wie `LWB_IDLE_CONFIRM_MS`
+    /// im CUPS-Backend.
+    public var idleConfirmInterval: Duration
 
     public init(pollInterval: Duration = .milliseconds(250), waitPollInterval: Duration = .seconds(2),
                 statusTimeout: Duration = .seconds(3), reprintInterruptedLabel: Bool = true,
                 reprintAfterError: Int = 0,
                 resumeAfterRecovery: Bool = true, maxReconnectAttempts: Int = 6,
                 reconnectDelay: Duration = .seconds(2), maxSilentPolls: Int = 5,
-                lookahead: Bool = true, lookaheadPollInterval: Duration = .milliseconds(100)) {
+                lookahead: Bool = true, lookaheadPollInterval: Duration = .milliseconds(100),
+                idleConfirmInterval: Duration = .milliseconds(200)) {
         self.pollInterval = pollInterval
         self.waitPollInterval = waitPollInterval
         self.statusTimeout = statusTimeout
@@ -59,6 +65,7 @@ public struct PacedJobOptions: Sendable, Hashable {
         self.maxSilentPolls = max(1, maxSilentPolls)
         self.lookahead = lookahead
         self.lookaheadPollInterval = lookaheadPollInterval
+        self.idleConfirmInterval = idleConfirmInterval
     }
 
     public static let standard = PacedJobOptions()
@@ -364,7 +371,9 @@ public struct PacedJobSender: Sendable {
 /// `~HS` meldet `formats in receive buffer` (empfangene, noch nicht begonnene Formate) und
 /// `labels remaining in batch` (Rest der Menge, die gerade gedruckt wird). Ein Format verlässt den
 /// Puffer, wenn es zu drucken beginnt. Ein gerade gesendetes Format ist evtl. noch nicht gezählt
-/// (``fresh``): Erst die nächste Antwort entscheidet über „schon fertig“.
+/// (``fresh``); eines, das nie als druckend gesehen wurde, gilt erst nach zwei „leer“-Antworten im
+/// Abstand von mindestens ``PacedJobOptions/idleConfirmInterval`` als fertig (dazwischen kann der Drucker
+/// es vorbereiten).
 struct PacedFlightState: Sendable, Hashable {
     /// Höchstzahl der Formate im Drucker (eins druckt, eins wartet).
     static let lookahead = 2
@@ -378,6 +387,9 @@ struct PacedFlightState: Sendable, Hashable {
     var queued = false
     /// Gerade gesendet, noch keine Antwort ausgewertet.
     var fresh = true
+    /// Antworten in Folge „nicht im Puffer, kein Rest“, ohne dass es begonnen hat, und die erste davon.
+    var idleSeen = 0
+    var idleSince: ContinuousClock.Instant?
 
     init(quantity: Int) {
         self.quantity = max(1, quantity)
@@ -387,9 +399,17 @@ struct PacedFlightState: Sendable, Hashable {
     /// Bereits gedruckte Exemplare.
     var printed: Int { started ? max(0, quantity - remaining) : 0 }
 
-    /// Wertet eine `~HS`-Antwort aus; liefert die Zahl der vorn fertig gewordenen Formate (die der
-    /// Aufrufer zählt und entfernt).
-    static func apply(_ flights: inout [PacedFlightState], status: HostStatus) -> Int {
+    /// Noch eine „leer“-Antwort für ein nicht begonnenes Format: fertig?
+    private mutating func idleConfirmed(now: ContinuousClock.Instant, confirm: Duration) -> Bool {
+        if idleSeen == 0 { idleSince = now }
+        idleSeen += 1
+        return idleSeen >= 2 && now - (idleSince ?? now) >= confirm
+    }
+
+    /// Wertet eine `~HS`-Antwort (zum Zeitpunkt `now`) aus; liefert die Zahl der vorn fertig gewordenen
+    /// Formate (die der Aufrufer zählt und entfernt).
+    static func apply(_ flights: inout [PacedFlightState], status: HostStatus,
+                      now: ContinuousClock.Instant = .now, idleConfirm: Duration = .milliseconds(200)) -> Int {
         guard !flights.isEmpty else { return 0 }
         let inBuffer = status.formatsInReceiveBuffer
         let remaining = status.labelsRemainingInBatch
@@ -403,30 +423,43 @@ struct PacedFlightState: Sendable, Hashable {
                 }
             } else if inBuffer > 0 {
                 flights[0].queued = true          // wartet im Puffer
+                flights[0].idleSeen = 0
             } else if remaining > 0 {
                 flights[0].started = true
                 flights[0].remaining = min(remaining, flights[0].quantity)
+                flights[0].idleSeen = 0
             } else if flights[0].queued || !flights[0].fresh {
-                done = 1                          // nicht mehr im Puffer, kein Rest: fertig
+                // Nicht (mehr) im Puffer, kein Rest: fertig – oder in Vorbereitung. Erst eine weitere
+                // solche Antwort, mindestens `idleConfirm` später, zählt es als fertig.
+                if flights[0].idleConfirmed(now: now, confirm: idleConfirm) { done = 1 }
             }
             // sonst: gerade gesendet und evtl. noch nicht gezählt – die nächste Antwort entscheidet
         } else {
             if inBuffer > 0 {
                 flights[1].queued = true          // das jüngere wartet
+                flights[1].idleSeen = 0
                 if remaining > 0 {
                     flights[0].remaining = min(remaining, flights[0].quantity)
                 } else {
                     done = 1
                 }
             } else if remaining > 0 {
-                if flights[1].queued || !flights[1].fresh || remaining > flights[0].remaining {
-                    done = 1                      // das jüngere hat begonnen, das ältere ist fertig
+                // Das jüngere hat begonnen, das ältere ist fertig – sicher nur, wenn das jüngere im Puffer
+                // gesehen wurde oder der Rest größer als der des älteren ist; sonst offen lassen (nichts
+                // Drittes senden).
+                if flights[1].queued || remaining > flights[0].remaining {
+                    done = 1
                     flights[1].started = true
                     flights[1].remaining = min(remaining, flights[1].quantity)
+                    flights[1].idleSeen = 0
                 }
-                // sonst: das jüngere ist evtl. noch nicht gezählt und das ältere druckt noch
             } else {
-                done = flights[1].queued || !flights[1].fresh ? 2 : 1
+                // Kein Rest: das ältere ist fertig; das jüngere entscheidet die nächste Antwort.
+                done = 1
+                if flights[1].queued || !flights[1].fresh {
+                    flights[1].idleSeen = 0
+                    _ = flights[1].idleConfirmed(now: now, confirm: idleConfirm)
+                }
             }
         }
         for index in done..<flights.count { flights[index].fresh = false }
@@ -464,6 +497,8 @@ private final class PacedJobRun {
         var state: PacedFlightState
         /// Vollständig gesendet.
         var written = false
+        /// Gesendet, während ein anderes Format im Drucker war (für ``checkWaitingCounted(_:done:)``).
+        var behind = false
 
         init(segment: PacedJobPlan.Segment, reprint: Bool) {
             self.segment = segment
@@ -484,6 +519,9 @@ private final class PacedJobRun {
 
     /// Formate im Drucker, älteste zuerst (höchstens ``PacedFlightState/lookahead``).
     private var flights: [Flight] = []
+    /// Vorauslauf für diesen Auftrag (``PacedJobOptions/lookahead``; aus, sobald der Drucker ein wartendes
+    /// Format nicht im Puffer zählt).
+    private lazy var lookahead = options.lookahead
     /// Nach einem Neustart des Druckers erneut zu sendende Formate (vor allem anderen).
     private var resendQueue: [Flight] = []
     /// Vollständig gedruckte Etiketten des Auftrags (fertige Formate).
@@ -571,7 +609,7 @@ private final class PacedJobRun {
             report(0)
             for segment in plan.segments {
                 // Downloads (Grafiken, Schriften) erst in einen leeren Drucker.
-                try await readyForNext(options.lookahead && containsDownload(segment) ? .drain : .next)
+                try await readyForNext(lookahead && containsDownload(segment) ? .drain : .next)
                 try await launch(Flight(segment: segment, reprint: false))
             }
             // Alles gedruckt; mit Nachdruck zweimal „leer“ (endet die Rolle mit dem letzten Etikett, meldet
@@ -646,9 +684,22 @@ private final class PacedJobRun {
     /// Wertet `status` für die Formate im Drucker aus und zählt fertige.
     private func applyStatus(_ status: HostStatus) {
         var states = flights.map(\.state)
-        let done = PacedFlightState.apply(&states, status: status)
+        let done = PacedFlightState.apply(&states, status: status, now: .now, idleConfirm: options.idleConfirmInterval)
+        if lookahead { checkWaitingCounted(states, done: done) }
         for index in states.indices { flights[index].state = states[index] }
         for _ in 0..<done { completeFirst() }
+    }
+
+    /// Vorauslauf setzt voraus, dass der Drucker ein wartendes Format unter „formats in receive buffer“
+    /// zählt, bis es zu drucken beginnt. Wurde eines, das hinter einem anderen gesendet wurde, als begonnen
+    /// bzw. fertig erkannt, ohne je im Puffer gesehen worden zu sein, tut dieser Drucker das evtl. nicht –
+    /// dann für den Rest des Auftrags immer nur ein Format im Drucker (wie das CUPS-Backend).
+    private func checkWaitingCounted(_ states: [PacedFlightState], done: Int) {
+        for index in states.indices where flights[index].behind && !states[index].queued
+            && (index < done || states[index].started) {
+            lookahead = false
+            return
+        }
     }
 
     /// Das älteste Format ist fertig gedruckt: zählen und entfernen.
@@ -674,6 +725,7 @@ private final class PacedJobRun {
         var flight = flight
         flight.state = PacedFlightState(quantity: flight.segment.quantity)
         flight.written = false
+        flight.behind = !flights.isEmpty
         flights.append(flight)
         reportProgress()
         while true {
@@ -750,7 +802,10 @@ private final class PacedJobRun {
             let idle = blocked == nil && flights.isEmpty && !busy
             idleStreak = idle ? idleStreak + 1 : 0
             if mode == .next || priorityWork {
-                if blocked == nil, options.lookahead || flights.isEmpty, !status.partialFormatInProgress,
+                // Ein Nachdruck ist vorgemerkt, kann aber noch nicht beginnen: kein weiteres Format des
+                // Auftrags davor (was beim Fehler nicht im Drucker war, druckt nach dem Nachdruck).
+                let hold = !priorityWork && !pendingReprint.isEmpty
+                if !hold, blocked == nil, lookahead || flights.isEmpty, !status.partialFormatInProgress,
                    PacedFlightState.slot(flights.map(\.state), status: status) {
                     return
                 }
@@ -960,6 +1015,25 @@ private final class PacedJobRun {
         // Behalten bzw. nicht prüfbar: Was im Drucker liegt, druckt er selbst – nichts erneut senden.
         let tailIndex: Int? = flights.last?.written == false ? flights.count - 1 : nil
         let writtenCount = flights.count - (tailIndex == nil ? 0 : 1)
+        // Über einen Verbindungsabbruch hinweg nicht prüfen, ob der Drucker wartende Formate zählt.
+        for index in flights.indices { flights[index].behind = false }
+        if verdict == .kept, writtenCount > 0 {
+            // Das jüngste vollständig gesendete Format, dessen Ankommen noch keine Antwort zeigte (nie im
+            // Puffer, nie begonnen): Seine Daten können mit der Verbindung verloren sein. Angekommen nur,
+            // wenn die erste Antwort es zeigt; sonst nicht raten (wie „nicht prüfbar“).
+            let last = writtenCount - 1
+            let state = flights[last].state
+            if !state.queued && !state.started {
+                let shown = first.formatsInReceiveBuffer > 0
+                    || (writtenCount == 1 ? first.labelsRemainingInBatch > 0
+                                          : first.labelsRemainingInBatch > flights[0].state.remaining)
+                if first.formatsInReceiveBuffer > 0 { flights[last].state.queued = true }
+                if !shown {
+                    uncertain += state.quantity
+                    onEvent(.uncertain(labels: state.quantity))
+                }
+            }
+        }
         if verdict == .unknown && writtenCount > 0 {
             // Nicht raten: erneut senden könnte doppelt drucken, nicht senden Etiketten auslassen.
             let missing = flights.prefix(writtenCount).reduce(0) {
@@ -980,6 +1054,7 @@ private final class PacedJobRun {
         }
         flights[tailIndex].written = true
         flights[tailIndex].state.fresh = true
+        if arrived && first.formatsInReceiveBuffer > 0 { flights[tailIndex].state.queued = true }
     }
 
     /// Der Drucker wurde neu gestartet (Puffer weg): Was von den Formaten im Drucker zuletzt als gedruckt

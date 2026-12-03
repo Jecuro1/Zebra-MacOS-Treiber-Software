@@ -234,14 +234,17 @@ typedef struct lwb_flight_state {
     bool queued;        /* im Empfangspuffer gesehen („formats in receive buffer“ ≥ 1) */
     bool fresh;         /* gesendet, seither noch keine ~HS-Antwort ausgewertet */
     int idle_seen;      /* Antworten in Folge „nicht im Puffer, kein Rest“, ohne dass es begonnen hat */
+    long long idle_since; /* Zeitpunkt (ms) der ersten dieser Antworten */
 } lwb_flight_state;
 
 /**
- * So viele Antworten in Folge „Puffer leer, kein Rest“ braucht ein Format, das nie als druckend gesehen
- * wurde, um als fertig zu gelten: Zwischen dem Verlassen des Empfangspuffers und dem ersten gemeldeten Rest
- * bereitet der Drucker das Format vor (Grafik aufbauen) – eine einzelne Antwort darin sähe „fertig“.
+ * Ein Format, das nie als druckend gesehen wurde, gilt erst als fertig, wenn mindestens zwei Antworten in
+ * Folge „Puffer leer, kein Rest“ melden, die mindestens so viele Millisekunden auseinanderliegen: Zwischen
+ * dem Verlassen des Empfangspuffers und dem ersten gemeldeten Rest bereitet der Drucker das Format vor
+ * (Grafik aufbauen) – eine einzelne Antwort darin sähe „fertig“. Wie früher „zweimal leer“ im Abstand der
+ * Abfrage (200 ms).
  */
-#define LWB_IDLE_CONFIRM 2
+#define LWB_IDLE_CONFIRM_MS 200
 
 /**
  * Wertet eine ~HS-Antwort für die gesendeten Formate flights[0, count) aus (älteste zuerst, höchstens
@@ -256,10 +259,11 @@ typedef struct lwb_flight_state {
  * druckt (das ältere ist fertig), wenn das jüngere im Puffer gesehen wurde oder der Rest größer als der
  * des älteren ist – sonst bleibt es offen (das jüngere evtl. noch nicht gezählt). Ein gerade gesendetes
  * Format zählt der Drucker evtl. erst eine Antwort später (`fresh`); ein Format, das nie als druckend
- * gesehen wurde, gilt erst nach LWB_IDLE_CONFIRM Antworten „Puffer leer, kein Rest“ in Folge als
- * fertig (`idle_seen`).
+ * gesehen wurde, gilt erst nach zwei Antworten „Puffer leer, kein Rest“ in Folge, die mindestens
+ * `idle_confirm_ms` auseinanderliegen (`now_ms`: Zeitpunkt dieser Antwort), als fertig (`idle_seen`).
  */
-size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status);
+size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
+                         long idle_confirm_ms);
 
 /**
  * Darf das nächste Format gesendet werden (ohne Fehler bzw. Pause, das prüft der Aufrufer)? Ohne

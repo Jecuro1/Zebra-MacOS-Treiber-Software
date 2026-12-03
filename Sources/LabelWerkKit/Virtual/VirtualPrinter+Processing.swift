@@ -79,6 +79,13 @@ extension VirtualPrinter {
 
     // MARK: - Statusantworten
 
+    /// „Formate im Puffer“ für `~HS`: empfangene, noch nicht begonnene (und nicht in Vorbereitung); ohne
+    /// ``countsWaitingFormats`` keine, solange ein anderes druckt bzw. vorbereitet wird.
+    private var formatsInReceiveBuffer: Int {
+        if !countsWaitingFormats, queued.contains(where: { $0.started || $0.preparing }) { return 0 }
+        return queued.filter { !$0.started && !$0.preparing }.count
+    }
+
     func hostStatus() -> HostStatus {
         let continuous = store.rawValue("ezpl.media_type")?.contains("continuous") == true
         var function = 0
@@ -89,7 +96,7 @@ extension VirtualPrinter {
             paperOut: mediaOut,
             paused: paused,
             labelLengthDots: labelLengthDots,
-            formatsInReceiveBuffer: queued.filter { !$0.started }.count,
+            formatsInReceiveBuffer: formatsInReceiveBuffer,
             receiveBufferFull: false,
             diagnosticMode: false,
             partialFormatInProgress: stream.isInsideFormat,
@@ -450,8 +457,8 @@ extension VirtualPrinter {
     func printOrQueue(_ label: RenderedLabel, record: String? = nil, pauseEvery: Int = 0) {
         queued.append(QueuedFormat(label: label, remaining: max(1, label.quantity),
                                    record: record ?? Self.printRecord(for: label), pauseEvery: pauseEvery))
-        if queued.contains(where: \.started) {
-            maxWaitingCount = max(maxWaitingCount, queued.filter { !$0.started }.count)
+        if queued.contains(where: { $0.started || $0.preparing }) {
+            maxWaitingCount = max(maxWaitingCount, queued.filter { !$0.started && !$0.preparing }.count)
         }
         flushQueue()
     }

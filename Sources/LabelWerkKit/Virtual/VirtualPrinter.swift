@@ -110,6 +110,11 @@ public actor VirtualPrinter: PrinterConnection {
     var queued: [QueuedFormat] = []
     /// Druckzeit je Etikett (`nil` = sofort drucken, Standard), siehe ``setPrintTime(_:)``.
     var printTime: Duration?
+    /// Vorbereitung eines Formats nach dem Verlassen des Puffers (``setRenderTime(_:)``).
+    var renderTime: Duration?
+    /// Wartende Formate hinter einem druckenden unter „Formate im Puffer“ zählen
+    /// (``setCountsWaitingFormats(_:)``, Standard an).
+    var countsWaitingFormats = true
     /// Gedruckte Exemplare (``printLog``-Zählung) bei jedem Vorschub an die Abreißkante
     /// (``tearOffAdvances``).
     var advanceLog: [Int] = []

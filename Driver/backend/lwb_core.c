@@ -971,7 +971,17 @@ static long clamp_remaining(long rem, long quantity)
     return rem > quantity ? quantity : rem;
 }
 
-size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status)
+/* Noch eine Antwort „nicht im Puffer, kein Rest“ für ein nicht begonnenes Format: fertig? */
+static bool idle_confirmed(lwb_flight_state *f, long long now_ms, long idle_confirm_ms)
+{
+    if (f->idle_seen == 0)
+        f->idle_since = now_ms;
+    f->idle_seen++;
+    return f->idle_seen >= 2 && now_ms - f->idle_since >= idle_confirm_ms;
+}
+
+size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
+                         long idle_confirm_ms)
 {
     if (count == 0)
         return 0;
@@ -996,8 +1006,9 @@ size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host
         } else if (h->queued || !h->fresh) {
             /* Nicht (mehr) im Puffer, kein Rest: fertig – oder der Drucker bereitet es gerade vor (hat es
              * aus dem Puffer genommen, meldet die Restetiketten aber erst, wenn es druckt). Erst eine
-             * zweite solche Antwort in Folge zählt es als fertig (wie früher „zweimal leer“). */
-            if (++h->idle_seen >= LWB_IDLE_CONFIRM)
+             * weitere solche Antwort, mindestens idle_confirm_ms später, zählt es als fertig (wie früher
+             * „zweimal leer“). */
+            if (idle_confirmed(h, now_ms, idle_confirm_ms))
                 done = 1;
         }
         /* fresh und leer: evtl. noch nicht gezählt – die nächste Antwort entscheidet */
@@ -1026,8 +1037,10 @@ size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host
              * vorbereitet werden – das entscheidet (gezählt bzw. nicht mehr frisch) die nächste
              * Antwort, wie für ein einzelnes Format. */
             done = 1;
-            if (t->queued || !t->fresh)
-                t->idle_seen = 1;
+            if (t->queued || !t->fresh) {
+                t->idle_seen = 0;
+                (void)idle_confirmed(t, now_ms, idle_confirm_ms);
+            }
         }
     }
     for (size_t k = done; k < count; k++)

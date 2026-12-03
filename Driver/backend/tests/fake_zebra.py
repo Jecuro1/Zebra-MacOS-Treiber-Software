@@ -44,6 +44,14 @@ Ein TCP-Server (Rohdatenport) mit dem Verhalten, auf das sich das Backend verlä
   backfeeds only the first label of a batch“). ``tear_off_advances`` zählt diese Vorschübe; liegt das
   nächste Format rechtzeitig im Puffer, druckt er ohne Vorschub durch. ``max_waiting`` ist die höchste
   Zahl druckender Formate, die gleichzeitig im Puffer warteten, während eines druckte.
+* ``render_time``: Ein Format, das den Puffer verlässt, bereitet der Drucker so lange vor (Grafik
+  aufbauen), bevor es druckt – währenddessen meldet ``~HS`` weder ein Format im Puffer noch Restetiketten.
+* ``lose_format``: Kommt ein Format mit diesem ^FD-Inhalt an, gehen seine Bytes verloren und die
+  Verbindung bricht ab (wie ein RST, während Daten unterwegs sind); ``lose_down`` Sekunden nicht
+  erreichbar. Der Drucker bleibt an und behält alles andere.
+* ``counts_waiting=False``: Ein Format, das hinter einem druckenden wartet, zählt nicht unter „Formate im
+  Puffer“ (ein Drucker, der es schon vorbereitet) – das Backend darf dann nie mehr als zwei Formate im
+  Drucker haben und muss trotzdem genau zählen.
 
 Aufgezeichnet werden die gedruckten Etiketten (Kennung = Inhalt von ^FD), alle empfangenen Bytes,
 gesehene Steuerbefehle und die höchste Zahl gleichzeitig im Drucker liegender druckender Formate.
@@ -78,6 +86,7 @@ class Batch:
     remaining: int
     pause_every: int = 0         # ^PQq,p,0,N: Pause nach je p Etiketten und am Formatende
     done: int = 0
+    ready_at: float = 0.0        # vorbereitet (render_time) ab diesem Zeitpunkt
 
 
 @dataclass
@@ -96,6 +105,10 @@ class FakeZebra:
     process_delay: float = 0.03       # Bearbeitungszeit nicht druckender Formate
     answer_directory: bool = True     # ^HW beantworten
     read_throttle: int = 0            # Bytes je 5 ms (0 = unbegrenzt)
+    render_time: float = 0.0          # Vorbereitung eines Formats nach dem Verlassen des Puffers
+    counts_waiting: bool = True       # wartendes Format unter „Formate im Puffer“ zählen
+    lose_format: str = ""             # Format mit diesem ^FD-Inhalt geht samt Verbindung verloren
+    lose_down: float = 0.5
 
     def __post_init__(self) -> None:
         self.lock = threading.RLock()
@@ -243,6 +256,13 @@ class FakeZebra:
 
     def _parse(self, buffer: bytearray, conn: socket.socket) -> None:
         """Verarbeitet vollständige Befehle/Formate am Anfang des Puffers."""
+        if self.lose_format:
+            marker = (self.format_prefix + "FD" + self.lose_format + self.format_prefix + "FS").encode("latin-1")
+            if marker in buffer:
+                self.lose_format = ""
+                buffer.clear()
+                threading.Thread(target=self.drop_connection, kwargs={"down": self.lose_down}, daemon=True).start()
+                return
         while buffer:
             fp = self.format_prefix.encode()
             cp = self.control_prefix.encode()
@@ -346,7 +366,11 @@ class FakeZebra:
     def _host_status(self) -> bytes:
         with self.lock:
             formats = len(self.queue) + len(self.pending)
+            if not self.counts_waiting and self.batch is not None:
+                formats -= len(self.queue)   # wartende schon in Vorbereitung, nicht gezählt
             remaining = self.batch.remaining if self.batch else 0
+            if self.batch is not None and time.monotonic() < self.batch.ready_at:
+                remaining = 0                 # wird noch vorbereitet
             line1 = "030,%d,%d,0609,%03d,0,0,0,000,0,0,0" % (self.paper_out, self.paused, formats)
             line2 = "000,0,%d,%d,%d,2,6,0,%08d,1,000" % (self.head_open, self.ribbon_out, self.thermal_transfer,
                                                          remaining)
@@ -419,10 +443,14 @@ class FakeZebra:
             with self.lock:
                 if self.batch is None and self.queue and not self._blocked() and not self.pending:
                     self.batch = self.queue.pop(0)
+                    self.batch.ready_at = time.monotonic() + self.render_time
                 batch = self.batch
                 blocked = self._blocked()
             if batch is None or blocked:
                 time.sleep(0.005)
+                continue
+            if time.monotonic() < batch.ready_at:
+                time.sleep(batch.ready_at - time.monotonic())
                 continue
             # Ein Etikett drucken (Fehler kann mitten im Etikett eintreten).
             fault = self._due_fault()

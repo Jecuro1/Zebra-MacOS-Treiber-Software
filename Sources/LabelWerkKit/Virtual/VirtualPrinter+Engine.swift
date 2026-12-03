@@ -31,6 +31,9 @@ extension VirtualPrinter {
         var record: String
         /// Der Druck hat begonnen (zählt nicht mehr als „Format im Puffer“).
         var started = false
+        /// Aus dem Puffer genommen und in Vorbereitung (``VirtualPrinter/setRenderTime(_:)``): zählt weder
+        /// als „Format im Puffer“ noch mit Restexemplaren.
+        var preparing = false
         /// Schon in ``renderedLabels`` eingetragen (je Format einmal).
         var listed = false
         /// `^PQq,p,0,N`: Pause nach je p Exemplaren und am Ende der Menge (nur mit
@@ -83,6 +86,19 @@ extension VirtualPrinter {
 
     /// Aktuelle Druckzeit je Etikett (`nil` = sofort).
     public var currentPrintTime: Duration? { printTime }
+
+    /// Vorbereitungszeit eines Formats (nur mit Druckzeit): Verlässt ein Format den Puffer, baut der
+    /// Drucker es so lange auf, bevor er druckt – währenddessen meldet `~HS` weder ein Format im Puffer
+    /// noch Restetiketten (wie das Testgerät `render_time` des CUPS-Backends). `nil` = keine.
+    public func setRenderTime(_ duration: Duration?) {
+        renderTime = duration.flatMap { $0 > .zero ? $0 : nil }
+    }
+
+    /// `false`: Ein Format, das hinter einem druckenden wartet, zählt nicht unter „Formate im Puffer“
+    /// (ein Drucker, der es schon vorbereitet; Testgerät `counts_waiting` des CUPS-Backends).
+    public func setCountsWaitingFormats(_ on: Bool) {
+        countsWaitingFormats = on
+    }
 
     /// Plant einen Fehler: Nach `afterLabels` weiteren fehlerfrei gedruckten Exemplaren tritt `fault`
     /// mitten im nächsten Exemplar auf. Mit `clearAfter` wird der Fehler nach dieser Zeit behoben
@@ -191,6 +207,15 @@ extension VirtualPrinter {
     /// inzwischen neu gestartetes nicht austrägt.
     private func runEngine(printTime: Duration) async {
         while canPrint, !queued.isEmpty {
+            if !queued[0].started, let renderTime {
+                // Vorbereiten (Grafik aufbauen): weder im Puffer gezählt noch mit Restexemplaren.
+                queued[0].preparing = true
+                try? await Task.sleep(for: renderTime)
+                if Task.isCancelled { return }
+                guard !queued.isEmpty else { break }
+                queued[0].preparing = false
+                guard canPrint else { break }
+            }
             queued[0].started = true
             try? await Task.sleep(for: printTime)
             if Task.isCancelled { return }
