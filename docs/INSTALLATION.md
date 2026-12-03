@@ -754,8 +754,11 @@ warten weitere Aufträge, verwirft **„Wartende verwerfen“** sie, ohne dass s
 **So funktioniert es:** Bisher übergab macOS einen Auftrag in einem Stück an den Drucker und meldete ihn
 sofort als erledigt – was der Drucker nach „Papier leer“ noch im Speicher hatte, wusste der Mac nicht.
 Jetzt sendet LabelWerk ein Etikett nach dem anderen und fragt den Drucker dazwischen nach seinem Zustand
-(`~HS`): Erst wenn ein Etikett fertig ist, folgt das nächste. Im Drucker liegt deshalb nie mehr als ein
-Etikett, und der Mac weiß jederzeit, wie weit der Auftrag ist. Dazu schaltet LabelWerk am Drucker
+(`~HS`): Sobald ein Etikett zu drucken beginnt, folgt das nächste und wartet im Drucker. Im Drucker
+liegen deshalb höchstens zwei Etiketten – eins druckt, eins wartet –, und der Mac weiß jederzeit, wie weit
+der Auftrag ist. Weil das nächste Etikett schon bereitliegt, druckt der Drucker durch wie bei einem Auftrag
+in einem Stück: Im Abreißmodus schiebt er erst nach dem letzten Etikett an die Abreißkante vor (und zieht
+vor dem nächsten Auftrag einmal zurück), nicht nach jedem Etikett. Dazu schaltet LabelWerk am Drucker
 „Etikett nach Fehler erneut drucken“ ein (`^JZY`). Die macOS-Warteschlangen, die LabelWerk anlegt oder
 übernimmt, nutzen dafür den LabelWerk-Anschluss **`labelwerk://Adresse:9100`** statt `socket://`
 (bestehende LabelWerk-Warteschlangen stellt das Update automatisch um); beim Druck aus der App macht
@@ -782,6 +785,10 @@ Druckers gewartet wird (je Etikett meist unter einer halben Sekunde), aber ohne 
   senden – was schon angekommen ist, würde sonst doppelt gedruckt.
 * Wird der Drucker genau zwischen zwei Statusabfragen ausgeschaltet, kann ein einzelnes Etikett doppelt
   kommen – fehlen wird keines.
+* Bei sehr kurzen Etiketten (schneller gedruckt als eine Statusabfrage dauert, etwa 0,1 s) kann ein
+  Etikett fertig sein, bevor das nächste ankommt; der Drucker schiebt dann dazwischen einmal an die
+  Abreißkante vor. Wer für eine Warteschlange wieder strikt ein Etikett nach dem anderen will, hängt
+  `?lookahead=0` an die Geräte-URI (`sudo lpadmin -p NAME -v 'labelwerk://Adresse:9100?lookahead=0'`).
 
 ### Die letzten Etiketten zusätzlich nachdrucken (Rollenende, Klebestreifen)
 
@@ -930,7 +937,7 @@ dieser Stelle nicht vorhanden.
 | Druckeinstellungen › Temperatur 1 … 30 | Temperatur 1 … 30 | Druckoptionen › Temperatur | `lwDarkness`: `0` … `30` (`~SD`) |
 | Druckeinstellungen › Druckmodus: Thermotransfer, Thermo-Direkt | Druckmodus (nur die Verfahren des Modells) | Druckoptionen › Druckmodus | `lwMediaType`: `ThermalTransfer`, `DirectThermal` (`^MT`) |
 | Versatz › Oben / Links (mm) | Versatz › Oben, Links | Druckoptionen › Versatz oben, Versatz links | `lwLabelTop`: −120 … 120 (`^LT`), `lwLabelLeft`: −9999 … 9999 Punkte (`^LS`) |
-| Erweiterte Einstellungen › Rückzug: Kein Rückzug, Vor dem Drucken, Nach dem Drucken, Standard | Erweiterte Einstellungen › Rückzug | Druckoptionen › Rückzug | `lwBackfeed`: `Off`, `Before`, `After`, `Normal` (`~JS`) |
+| Erweiterte Einstellungen › Rückzug: Kein Rückzug, Vor dem Drucken, Nach dem Drucken, Standard | Erweiterte Einstellungen › Rückzug | Druckoptionen › Rückzug | `lwBackfeed`: `Off`, `Before`, `After`, `Normal` (`~JS`; „Standard“ zieht im Abreißmodus nur vor dem ersten Etikett eines Auftrags zurück – mit `labelwerk://` und beim Druck aus der App gilt das, weil das nächste Etikett schon im Drucker wartet, ebenfalls nur einmal je Auftrag) |
 | Erweiterte Einstellungen › Pausieren: Keine Pause oder nach N Etiketten | Pausieren: „Keine Pause“ oder „Nach Etiketten“ mit Anzahl 1 … 9999 | Druckoptionen › Pausieren (Keine Pause, nach 1, 2, 5, 10, 25, 50, 100 Etiketten) | `lwPauseEvery`: `0` … `9999` (nur ZPL; Pause nach jedem N-ten Etikett des ganzen Auftrags, nicht nach dem letzten – `^PQ n,g,0,N`) |
 | Erweiterte Einstellungen › Steuerzeichen: Standard, Intern | Steuerzeichen; bei „Intern“ Formatpräfix, Steuerpräfix und Trennzeichen | Druckoptionen › Steuerzeichen (die Zeichen selbst nur über die App bzw. `lpadmin`) | `lwControlChars`: `Standard`, `Printer`; Zeichen `lwFormatPrefix`, `lwControlPrefix`, `lwDelimiter` (ASCII-Code 33 … 126) |
 | Erweiterte Einstellungen › RTC aktualisieren: Druckzeit starten, Jedes Etikett, Jede Minute | RTC aktualisieren | Druckoptionen › RTC aktualisieren | `lwRTC`: `JobStart`, `EveryLabel`, `EveryMinute` (`^ST`, nur ZPL) |

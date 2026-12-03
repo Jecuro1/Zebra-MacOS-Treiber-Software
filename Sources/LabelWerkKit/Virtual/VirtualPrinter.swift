@@ -110,6 +110,15 @@ public actor VirtualPrinter: PrinterConnection {
     var queued: [QueuedFormat] = []
     /// Druckzeit je Etikett (`nil` = sofort drucken, Standard), siehe ``setPrintTime(_:)``.
     var printTime: Duration?
+    /// Gedruckte Exemplare (``printLog``-Zählung) bei jedem Vorschub an die Abreißkante
+    /// (``tearOffAdvances``).
+    var advanceLog: [Int] = []
+    /// Höchstzahl der Formate, die im Puffer warteten, während ein anderes gedruckt wurde.
+    var maxWaitingCount = 0
+    /// Gewollte Pausen aus `^PQq,p,0,N` simulieren (``setQuantityPauses(_:)``, Standard aus).
+    var simulateQuantityPauses = false
+    /// Gedruckte Exemplare bei jeder gewollten Pause (``programmedPauses``).
+    var programmedPauseLog: [Int] = []
     /// `^JZ`: Etikett, dessen Druck ein Fehler unterbrochen hat, danach erneut drucken (Standard `Y`).
     var reprintAfterError = true
     /// Druckwerk im Zeitbetrieb (läuft, solange gedruckt werden kann und Formate warten).

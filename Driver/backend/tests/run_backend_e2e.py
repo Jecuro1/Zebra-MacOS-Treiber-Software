@@ -543,7 +543,8 @@ def test_programmed_pause(ctx: Context) -> None:
         infos = run.lines("INFO")
         check(any(line.startswith("Drucker pausiert – zum Fortsetzen die Pause-Taste am Drucker drücken")
                   for line in infos), f"INFO „Drucker pausiert …“ fehlt: {infos}")
-        check("Etikett 25 von 25" in infos, f"Fortschritt fehlt: {infos}")
+        # Fortschritt wird abgefragt: Auf langsamen Rechnern kann „Etikett 25 von 25“ entfallen.
+        check("Etikett 25 von 25" in infos or "Alle 25 Etiketten gedruckt." in infos, f"Fortschritt fehlt: {infos}")
         printing = [f for f in printer.formats_received if "^FD" in f]
         check(len(printing) == 2, f"{len(printing)} druckende Formate statt 2 (Nachdruck?)")
     finally:
