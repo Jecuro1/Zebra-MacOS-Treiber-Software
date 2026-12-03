@@ -213,6 +213,54 @@ bool lwb_parse_reprint_count(const char *text, long *count);
  */
 long lwb_completed_in_format(const lwb_host_status *status, long quantity, bool written);
 
+/* ------------------------------------------------------------------------------------------ */
+/* Vorauslauf: Formate im Drucker (ARCHITECTURE.md §10 „Vorauslauf“)                          */
+/* ------------------------------------------------------------------------------------------ */
+
+/**
+ * Höchstzahl druckender Formate, die das Backend gleichzeitig im Drucker hat: eines, das druckt,
+ * und eines, das im Empfangspuffer wartet. Das wartende Format sorgt dafür, dass der Puffer zwischen
+ * zwei Etiketten nie leer ist – sonst hält ein Zebra jedes Etikett für das Auftragsende (im
+ * Abreißmodus Vorschub an die Abreißkante und Rückzug vor dem nächsten). Mehr als eines wartet nie:
+ * Was nach einem Fehler schon im Drucker liegt, druckt vor einem Nachdruck.
+ */
+#define LWB_LOOKAHEAD 2
+
+/** Was das Backend über ein gesendetes druckendes Format weiß. */
+typedef struct lwb_flight_state {
+    long quantity;      /* gesendete Menge (^PQ), mindestens 1 */
+    long remaining;     /* zuletzt gemeldete Restetiketten (gültig mit `started`) */
+    bool started;       /* der Drucker druckt es (bzw. hat es begonnen) */
+    bool queued;        /* im Empfangspuffer gesehen („formats in receive buffer“ ≥ 1) */
+    bool fresh;         /* gesendet, seither noch keine ~HS-Antwort ausgewertet */
+} lwb_flight_state;
+
+/**
+ * Wertet eine ~HS-Antwort für die gesendeten Formate flights[0, count) aus (älteste zuerst, höchstens
+ * LWB_LOOKAHEAD, flights[0] begonnen, sobald ein zweites gesendet ist). Liefert die Zahl der vorderen
+ * Formate, die fertig gedruckt sind (der Aufrufer entfernt sie); aktualisiert Restetiketten und
+ * Merker der übrigen.
+ *
+ * Grundlage (~HS, ZPL-Handbuch): „formats in receive buffer“ zählt empfangene, noch nicht begonnene
+ * Formate, „labels remaining in batch“ die Restetiketten der laufenden ^PQ-Menge (das unterbrochene
+ * Etikett zählt mit). Weil höchstens ein Format wartet, gilt: Formate im Puffer > 0 ⇒ das jüngste
+ * wartet, das ältere druckt (Rest > 0) bzw. ist fertig (Rest 0); Puffer leer und Rest > 0 ⇒ das jüngste
+ * druckt (das ältere ist fertig). Ein gerade gesendetes Format zählt der Drucker evtl. erst eine
+ * Antwort später: Solange es `fresh` ist, schließen „Puffer leer“ und ein Rest, der nicht größer als
+ * der des älteren ist, nichts (die nächste Antwort entscheidet) – wie bisher „zweimal leer“.
+ */
+size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status);
+
+/**
+ * Darf das nächste Format gesendet werden (ohne Fehler bzw. Pause, das prüft der Aufrufer)? Ohne
+ * Format im Drucker: wenn der Drucker leer ist. Mit einem: sobald es druckt und nichts im Puffer
+ * wartet (Formate im Puffer = 0, Rest > 0) – dann wartet das neue, während das vorige druckt.
+ */
+bool lwb_flights_slot(const lwb_flight_state *flights, size_t count, const lwb_host_status *status);
+
+/** Schon fertig gedruckte Etiketten eines Formats (Menge − Rest, sobald es begonnen hat). */
+long lwb_flight_printed(const lwb_flight_state *flight);
+
 /** Fertig gedruckte Etiketten eines Formats: Etiketten first … first+count−1 des Auftrags. */
 typedef struct lwb_label_run {
     long first;
