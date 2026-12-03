@@ -233,96 +233,6 @@ enum InstallCommands {
         if autoDetect, model == nil {
             warn("„\(identity?.model ?? "unbekannt")“ ist nicht im Modellkatalog – es wird eine generische PPD verwendet.")
         }
-
-        let request = QueueInstallRequest(
-            host: host, port: port, printerURI: descriptor.uriString, model: model, forceGeneric: forceGeneric,
-            resolution: explicitResolution, language: explicitLanguage, identity: identity, detected: autoDetect,
-            labelSize: requestedSize, stock: stock, stockChecked: explicitModel != nil, name: requestedName,
-            location: location, replace: replace, resume: resumeFlag, reprint: reprintFlag, setDefault: setDefault,
-            testPage: testPage, ppdDirectory: ppdDirectory, warnings: warnings)
-        let plan = try await installQueue(request, dryRun: dryRun, json: context.json)
-        if context.json { try Console.json(plan) }
-        return .success
-    }
-
-    /// Auftrag an ``installQueue(_:dryRun:json:)``: Gerät, Modell, Etikett, Name und Optionen einer
-    /// Warteschlange – von `install` aus den Argumenten, von `managed apply` aus der Konfiguration.
-    struct QueueInstallRequest {
-        var host: String
-        var port: Int
-        /// Drucker-URI für Anzeige und JSON (`tcp://host:port`).
-        var printerURI: String
-        /// Katalogmodell (`nil` = generische PPD).
-        var model: PrinterModel?
-        /// `--model generic`.
-        var forceGeneric = false
-        /// Ausdrücklich gewählte Auflösung bzw. Sprache – sie müssen zur gefundenen PPD passen.
-        var resolution: Resolution?
-        var language: PrinterLanguage?
-        /// Vom Drucker erkannt (`--model auto`).
-        var identity: PrinterIdentity?
-        var detected = false
-        /// Etikettengröße (`--size`, `--stock` bzw. das Format der Verwaltung).
-        var labelSize: QueueLabelSize?
-        var stock: LabelStock?
-        /// Die Größe wurde schon gegen das Modell geprüft (``checkStock(_:model:language:)``).
-        var stockChecked = false
-        /// Name der Warteschlange (`nil` = `Zebra_<Modell>_<Adresse>` bzw. eine vorhandene des Geräts).
-        var name: String?
-        /// Beschreibung (`nil` = der Name bzw. „<Modell> (<Adresse>)“).
-        var description: String?
-        var location: String?
-        var replace = false
-        /// `--resume`/`--no-resume` (`nil` = wie die vorhandene Warteschlange, sonst an).
-        var resume: Bool?
-        /// `--reprint` (`nil` = wie die vorhandene Warteschlange, sonst 1).
-        var reprint: Int?
-        var setDefault = false
-        var testPage = false
-        var ppdDirectory: String
-        /// Alle Einstellungen (samt `lwLabelWidth`/`lwLabelHeight`) als Standardwerte setzen –
-        /// `QueueDefaults.plan` wie in der App – statt die der vorhandenen Warteschlange zu übernehmen.
-        var enforceSettings: PrintSettings?
-        /// Einstellungen einer vorhandenen LabelWerk-Warteschlange übernehmen (wie `install`).
-        var keepExistingSettings = true
-        /// Ohne `name`: eine LabelWerk-Warteschlange desselben Geräts unter anderem Namen aktualisieren.
-        var reuseSameDevice = true
-        /// Hinweise, die vorher entstanden sind (z. B. bei der Erkennung).
-        var warnings: [String] = []
-    }
-
-    /// Richtet eine Warteschlange ein bzw. aktualisiert sie: PPD wählen, vorhandene Warteschlangen
-    /// prüfen, Befehle zusammenstellen und ausführen (`dryRun`: nur anzeigen). `json`: keine Ausgabe
-    /// auf stdout/stderr außer der von lpadmin, Hinweise nur im Ergebnis.
-    // swiftlint:disable:next function_body_length cyclomatic_complexity
-    static func installQueue(_ request: QueueInstallRequest, dryRun: Bool, json: Bool) async throws -> InstallPlan {
-        let explicitResolution = request.resolution
-        let explicitLanguage = request.language
-        let identity = request.identity
-        let model = request.model
-        let stock = request.stock
-        let requestedSize = request.labelSize
-        let requestedName = request.name
-        let location = request.location
-        let ppdDirectory = request.ppdDirectory
-        let host = request.host
-        let port = request.port
-        let replace = request.replace
-        let resumeFlag = request.resume
-        let reprintFlag = request.reprint
-        let setDefault = request.setDefault
-        let testPage = request.testPage
-        let enforced = request.enforceSettings
-        /// Einstellungen einer vorhandenen Warteschlange übernehmen (nicht, wenn alle gesetzt werden).
-        let carriesSettings = enforced == nil && request.keepExistingSettings
-        /// Format für die Prüfung „passt auf den Drucker?“ (bei --size ein eigenes Format).
-        let checkedStock = stock ?? requestedSize.map(sizeStock)
-        var warnings = request.warnings
-        /// Hinweis auf stderr – mit `json` stattdessen nur im Ergebnis (`warnings`).
-        func warn(_ text: String) {
-            warnings.append(text)
-            if !json { Console.err("Hinweis: \(text)") }
-        }
         let resolution = explicitResolution ?? identity?.resolution ?? model.map(defaultResolution(of:)) ?? .dpi203
         let language = explicitLanguage ?? model?.defaultLanguage ?? identity?.languages.first ?? .zpl
 
@@ -360,7 +270,7 @@ enum InstallCommands {
                  + "(\(queueLanguage.displayName), \(queueResolution.dpi) dpi) verwendet; \(effect).")
         }
         // Erst jetzt bekannt bei Erkennung bzw. ohne Katalogmodell (Grenzen der generischen PPD).
-        if let checkedStock, !request.stockChecked {
+        if let checkedStock, explicitModel == nil {
             try checkStock(checkedStock, model: model, language: queueLanguage)
         }
 
@@ -375,14 +285,14 @@ enum InstallCommands {
         var description: String
         if let requestedName {
             queue = sanitizedQueueName(requestedName)
-            description = request.description ?? requestedName
+            description = requestedName
             if queue != requestedName {
                 warn("Warteschlangenname „\(requestedName)“ → „\(queue)“ (CUPS erlaubt keine Leer- und Sonderzeichen).")
             }
         } else {
             let base = model?.name ?? identity?.model ?? queueLanguage.rawValue.uppercased()
             queue = sanitizedQueueName("Zebra_\(base)_\(host)")
-            description = request.description ?? "\(modelLabel) (\(host))"
+            description = "\(modelLabel) (\(host))"
         }
 
         // Vorhandene Warteschlangen (auch im Probelauf): Druckt schon eine LabelWerk-Warteschlange auf
@@ -392,7 +302,7 @@ enum InstallCommands {
         // desselben Geräts ist; jede andere nur mit --replace.
         let installedQueues = await CUPSQueues.list()
         var reused = false
-        if requestedName == nil, request.reuseSameDevice {
+        if requestedName == nil {
             let sameDevice = installedQueues.filter { CUPSQueues.isSameDevice($0.deviceURI, deviceURI) && isLabelWerkQueue($0) }
             if let same = sameDevice.first(where: { $0.name.caseInsensitiveCompare(queue) == .orderedSame }) ?? sameDevice.first {
                 if same.name.caseInsensitiveCompare(queue) != .orderedSame {
@@ -427,7 +337,7 @@ enum InstallCommands {
             // wie beim Update im postinstall des Treibers. Werte, die die neue PPD nicht kennt,
             // verwirft lpadmin. Ausdrücklich gewählte Werte und die Auflösung (sie steckt in der PPD)
             // bleiben außen vor; eine fremde PPD liefert keine passenden Werte.
-            if isLabelWerk, carriesSettings {
+            if isLabelWerk {
                 if let text = CUPSQueues.ppdText(ofQueue: existing.name), text.contains("*lwModel:") {
                     existingPPDText = text
                     var excluded: Set<String> = ["Resolution"]
@@ -467,11 +377,7 @@ enum InstallCommands {
         // Warteschlangen-Standards übersteht „lpadmin -P“ –, und fehlt er, gilt die Standard-Seitengröße,
         // die die Warteschlange danach hat (übernommen bzw. die der PPD). Endlosmaterial: keine Länge.
         var labelDefaults: (width: Int, height: Int)?
-        if let enforced {
-            if enforced.labelWidthHundredthsMM > 0 {
-                labelDefaults = (enforced.labelWidthHundredthsMM, enforced.labelHeightHundredthsMM)
-            }
-        } else if let requestedSize {
+        if let requestedSize {
             labelDefaults = (requestedSize.widthHundredths, stock?.isContinuous == true ? 0 : requestedSize.heightHundredths)
         } else if existing?.options[QueueDefaults.labelWidthOption] == nil {
             let continuous = keptSettings.contains("\(CUPSOptionName.tracking)=\(MediaTracking.continuous.cupsValue)")
@@ -510,16 +416,10 @@ enum InstallCommands {
         // Neue Warteschlangen werden nicht freigegeben; bei vorhandenen bleibt die Freigabe, wie sie ist.
         if existing == nil { queueArguments += ["-o", "printer-is-shared=false"] }
         for setting in keptSettings { queueArguments += ["-o", setting] }
-        if let enforced {
-            // Alle Einstellungen als Standardwerte (managed apply) – wie die App (QueueDefaults.plan).
-            queueArguments += QueueDefaults.plan(settings: enforced, language: generic == nil ? queueLanguage : nil,
-                                                 removingStale: existing != nil, resolution: queueResolution,
-                                                 labelSize: requestedSize,
-                                                 maxSpeed: model?.maxSpeed(queueResolution)).arguments
-        } else if let requestedSize {
+        if let requestedSize {
             queueArguments += ["-o", "\(QueueDefaults.pageSizeOption)=\(requestedSize.keyword)"]
         }
-        if let labelDefaults, enforced == nil {
+        if let labelDefaults {
             queueArguments += ["-o", "\(QueueDefaults.labelWidthOption)-default=\(labelDefaults.width)"]
             if labelDefaults.height > 0 {
                 queueArguments += ["-o", "\(QueueDefaults.labelHeightOption)-default=\(labelDefaults.height)"]
@@ -528,9 +428,7 @@ enum InstallCommands {
                 queueArguments += ["-R", "\(QueueDefaults.labelHeightOption)-default"]
             }
         }
-        if let explicitLanguage, generic == nil, enforced == nil {
-            queueArguments += ["-o", "lwLanguage=\(explicitLanguage.cupsValue)"]
-        }
+        if let explicitLanguage, generic == nil { queueArguments += ["-o", "lwLanguage=\(explicitLanguage.cupsValue)"] }
         if !resumeAfterError {
             // Merkt die Wahl: Treiber-Updates (postinstall) und die App stellen nicht auf labelwerk:// um.
             queueArguments += ["-o", "\(QueueDeviceURI.resumeOption)-default=False"]
@@ -558,10 +456,10 @@ enum InstallCommands {
         }
 
         var plan = InstallPlan(
-            printer: request.printerURI, deviceURI: deviceURI, resumeAfterError: resumeAfterError,
+            printer: descriptor.uriString, deviceURI: deviceURI, resumeAfterError: resumeAfterError,
             reprintAfterError: reprintAfterError, queue: queue, description: description,
             location: (location?.isEmpty ?? true) ? nil : location, existing: existing != nil, reused: reused,
-            keptSettings: keptSettings, detected: request.detected,
+            keptSettings: keptSettings, detected: autoDetect,
             detectedProduct: identity?.model, serialNumber: identity?.serialNumber,
             model: model?.id, modelName: model?.displayName, resolution: queueResolution.dpi,
             language: queueLanguage.rawValue, ppd: ppd.path, genericPPD: generic != nil,
@@ -573,8 +471,8 @@ enum InstallCommands {
             setDefault: setDefault, testPage: testPage,
             dryRun: dryRun, commands: commands, warnings: warnings, installed: false)
 
-        if !json {
-            Console.field("Drucker", request.printerURI)
+        if !context.json {
+            Console.field("Drucker", descriptor.uriString)
             if let identity {
                 var detected = identity.model ?? "unbekanntes Modell"
                 if let serial = identity.serialNumber { detected += ", Seriennummer \(serial)" }
@@ -622,7 +520,7 @@ enum InstallCommands {
             }
         }
         for (index, command) in commands.enumerated() {
-            if !json { Console.out("$ " + shellLine(command)) }
+            if !context.json { Console.out("$ " + shellLine(command)) }
             if dryRun { continue }
             if let temporaryTestPage, command.last == temporaryTestPage {
                 let text = "LabelWerk – Testseite\n\nWarteschlange: \(queue)\nDrucker: \(deviceURI)\nPPD: \(ppd.name)\n"
@@ -644,20 +542,21 @@ enum InstallCommands {
         }
 
         if dryRun {
-            if !json {
+            if !context.json {
                 Console.out("\nProbelauf – es wurde nichts eingerichtet. Ohne --dry-run wird die Warteschlange "
                             + (existing != nil ? "aktualisiert." : "angelegt."))
             }
         } else {
             plan.installed = true
-            if !json {
+            if !context.json {
                 Console.out("\nFertig: „\(queue)“ ist \(existing != nil ? "aktualisiert" : "eingerichtet") und steht in jedem Druckdialog bereit"
                             + " (macOS: Systemeinstellungen › Drucker & Scanner).")
                 if setDefault { Console.out("„\(queue)“ ist jetzt der Standarddrucker.") }
                 if testPage { Console.out("Die Testseite wurde an „\(queue)“ gesendet.") }
             }
         }
-        return plan
+        if context.json { try Console.json(plan) }
+        return .success
     }
 
     /// Prüft ausdrücklich gewählte Auflösung und Sprache gegen ein Katalogmodell.
