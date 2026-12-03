@@ -966,6 +966,78 @@ long lwb_completed_in_format(const lwb_host_status *status, long quantity, bool 
     return quantity;
 }
 
+static long clamp_remaining(long rem, long quantity)
+{
+    return rem > quantity ? quantity : rem;
+}
+
+size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status)
+{
+    if (count == 0)
+        return 0;
+    long fib = status->formats_in_buffer;
+    long rem = status->labels_remaining;
+    size_t done = 0;
+    lwb_flight_state *h = &flights[0];
+    if (count == 1 || !h->started) {
+        /* Ein Format (bzw. – kommt nicht vor – das ältere noch nicht begonnen: nur es auswerten). */
+        if (h->started) {
+            if (rem > 0)
+                h->remaining = clamp_remaining(rem, h->quantity);
+            else
+                done = 1;
+        } else if (fib > 0) {
+            h->queued = true;           /* wartet im Puffer (ein Rest davor gehört nicht zum Auftrag) */
+        } else if (rem > 0) {
+            h->started = true;
+            h->remaining = clamp_remaining(rem, h->quantity);
+        } else if (h->queued || !h->fresh) {
+            done = 1;                   /* nicht mehr im Puffer, kein Rest: fertig */
+        }
+        /* fresh und leer: evtl. noch nicht gezählt – die nächste Antwort entscheidet */
+    } else {
+        lwb_flight_state *t = &flights[1];
+        if (fib > 0) {
+            t->queued = true;           /* das jüngere wartet */
+            if (rem > 0)
+                h->remaining = clamp_remaining(rem, h->quantity);
+            else
+                done = 1;
+        } else if (rem > 0) {
+            if (t->queued || !t->fresh || rem > h->remaining) {
+                done = 1;               /* das jüngere hat begonnen, das ältere ist fertig */
+                t->started = true;
+                t->remaining = clamp_remaining(rem, t->quantity);
+            }
+            /* sonst: das jüngere ist evtl. noch nicht gezählt und das ältere druckt noch */
+        } else {
+            done = 1;                   /* kein Rest: das ältere ist fertig */
+            if (t->queued || !t->fresh)
+                done = 2;               /* das jüngere auch (gezählt, nicht mehr im Puffer) */
+        }
+    }
+    for (size_t k = done; k < count; k++)
+        flights[k].fresh = false;
+    return done;
+}
+
+bool lwb_flights_slot(const lwb_flight_state *flights, size_t count, const lwb_host_status *status)
+{
+    if (count == 0)
+        return status->formats_in_buffer == 0 && status->labels_remaining == 0;
+    if (count >= LWB_LOOKAHEAD)
+        return false;
+    return flights[0].started && status->formats_in_buffer == 0 && status->labels_remaining > 0;
+}
+
+long lwb_flight_printed(const lwb_flight_state *flight)
+{
+    if (!flight->started)
+        return 0;
+    long printed = flight->quantity - flight->remaining;
+    return printed < 0 ? 0 : printed;
+}
+
 size_t lwb_reprint_slices(const lwb_label_run *runs, size_t run_count, long anchor, long count,
                           lwb_reprint_slice *out, size_t out_size)
 {

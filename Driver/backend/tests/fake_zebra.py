@@ -38,6 +38,12 @@ Ein TCP-Server (Rohdatenport) mit dem Verhalten, auf das sich das Backend verlä
 * ``power_cycle()``: aus- und einschalten ohne Fehler (mitten im Druck).
 * ``read_throttle``: liest höchstens so viele Bytes je 5 ms (langsamer Empfang, für Abbrüche
   mitten im Senden).
+* Abreißmodus (Vorschub/Rückzug): Ist nach dem letzten Etikett eines Formats kein weiteres druckendes
+  Format im Empfangspuffer, hält ein Zebra das für das Auftragsende – er schiebt das Etikett an die
+  Abreißkante und zieht es vor dem nächsten wieder zurück (Zebra: „in tear-off mode the printer
+  backfeeds only the first label of a batch“). ``tear_off_advances`` zählt diese Vorschübe; liegt das
+  nächste Format rechtzeitig im Puffer, druckt er ohne Vorschub durch. ``max_waiting`` ist die höchste
+  Zahl druckender Formate, die gleichzeitig im Puffer warteten, während eines druckte.
 
 Aufgezeichnet werden die gedruckten Etiketten (Kennung = Inhalt von ^FD), alle empfangenen Bytes,
 gesehene Steuerbefehle und die höchste Zahl gleichzeitig im Drucker liegender druckender Formate.
@@ -112,6 +118,9 @@ class FakeZebra:
         self.head_open = False
         self.paused = False
         self.max_outstanding = 0
+        self.max_waiting = 0
+        self.tear_off_advances = 0
+        self.advance_after: List[int] = []    # Zahl der gedruckten Etiketten bei jedem Vorschub
         self.connections = 0
         self.status_queries = 0
         self.cancels = 0
@@ -369,6 +378,8 @@ class FakeZebra:
             self.queue.append(Batch(label.group(1) if label else "graphic", quantity, pause_every))
             outstanding = len(self.queue) + (1 if self.batch else 0)
             self.max_outstanding = max(self.max_outstanding, outstanding)
+            if self.batch is not None:
+                self.max_waiting = max(self.max_waiting, len(self.queue))
 
     # --- Druckwerk --------------------------------------------------------------------------
 
@@ -428,6 +439,11 @@ class FakeZebra:
                 batch.done += 1
                 if batch.remaining <= 0:
                     self.batch = None
+                    if not self.queue:
+                        # Puffer leer nach dem letzten Etikett des Formats: Auftragsende für den Drucker –
+                        # Vorschub an die Abreißkante (vor dem nächsten Etikett Rückzug).
+                        self.tear_off_advances += 1
+                        self.advance_after.append(len(self.printed))
                 if batch.pause_every > 0 and (batch.done % batch.pause_every == 0 or batch.remaining <= 0):
                     # ^PQ…,p,0,N: gewollte Pause nach je p Etiketten (Handbuch) und am Ende der
                     # Formatmenge (beobachtet am ZD421, nicht dokumentiert).

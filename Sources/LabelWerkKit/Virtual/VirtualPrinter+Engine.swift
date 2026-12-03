@@ -10,6 +10,11 @@ import LabelWerkRender
 // Formate) und `labels remaining in batch` (verbleibende Exemplare einschließlich des gerade
 // gedruckten).
 //
+// Wie ein Zebra-Drucker im Abreißmodus schiebt er das Medium an die Abreißkante vor, wenn nach dem
+// letzten Exemplar eines Formats kein weiteres im Puffer liegt (für ihn endet dort der Auftrag; vor
+// dem nächsten Etikett folgt der Rückzug). ``VirtualPrinter/tearOffAdvances`` zählt diese Vorschübe,
+// ``VirtualPrinter/maxWaitingFormats`` die höchste Zahl wartender Formate hinter einem druckenden.
+//
 // Fehler während des Drucks (Papier oder Farbband leer, Kopf offen) unterbrechen das Exemplar, das
 // gerade gedruckt wird: Mit `^JZY` (Standard der Firmware) wird es nach dem Beheben erneut gedruckt,
 // mit `^JZN` ist es verloren (``VirtualPrinter/spoiledLabels``). Eine Pause dagegen lässt das
@@ -28,6 +33,11 @@ extension VirtualPrinter {
         var started = false
         /// Schon in ``renderedLabels`` eingetragen (je Format einmal).
         var listed = false
+        /// `^PQq,p,0,N`: Pause nach je p Exemplaren und am Ende der Menge (nur mit
+        /// ``VirtualPrinter/setQuantityPauses(_:)``); 0 = keine.
+        var pauseEvery = 0
+        /// Bereits gedruckte Exemplare dieses Formats.
+        var done = 0
     }
 
     /// Fehlerzustände, die sich planen lassen.
@@ -129,6 +139,33 @@ extension VirtualPrinter {
     /// `true`, solange Formate auf den Druck warten oder gedruckt werden.
     public var isPrintingOrQueued: Bool { !queued.isEmpty }
 
+    /// Vorschübe an die Abreißkante: Nach dem letzten Exemplar eines Formats lag kein weiteres Format im
+    /// Puffer – für den Drucker endete dort ein Auftrag (im Abreißmodus Vorschub, vor dem nächsten
+    /// Etikett Rückzug).
+    public var tearOffAdvances: Int { advanceLog.count }
+
+    /// Je Vorschub an die Abreißkante die Zahl der bis dahin gedruckten Exemplare (``printLog``).
+    public var tearOffAdvanceAfter: [Int] { advanceLog }
+
+    /// Höchstzahl der Formate, die im Puffer warteten, während ein anderes gedruckt wurde.
+    public var maxWaitingFormats: Int { maxWaitingCount }
+
+    /// Simuliert gewollte Pausen aus `^PQq,p,0,N` (Pause nach je p Exemplaren und – wie am ZD421
+    /// beobachtet – am Ende der Menge). Standard: aus.
+    public func setQuantityPauses(_ on: Bool) {
+        simulateQuantityPauses = on
+    }
+
+    /// Je gewollter Pause (``setQuantityPauses(_:)``) die Zahl der bis dahin gedruckten Exemplare.
+    public var programmedPauses: [Int] { programmedPauseLog }
+
+    /// Setzt ``tearOffAdvances``, ``maxWaitingFormats`` und ``programmedPauses`` zurück.
+    public func resetPrintCounters() {
+        advanceLog.removeAll()
+        maxWaitingCount = 0
+        programmedPauseLog.removeAll()
+    }
+
     // MARK: Ablauf
 
     /// Druckt wartende Formate, sobald der Drucker bereit ist: ohne Druckzeit sofort, sonst startet
@@ -213,10 +250,17 @@ extension VirtualPrinter {
             printLogEntries.removeFirst(printLogEntries.count - Self.printLogLimit)
         }
         entry.remaining -= 1
-        if entry.remaining <= 0 {
+        entry.done += 1
+        let finished = entry.remaining <= 0
+        if finished {
             queued.removeFirst()
+            if queued.isEmpty { advanceLog.append(printLogEntries.count) }
         } else {
             queued[0] = entry
+        }
+        if simulateQuantityPauses, entry.pauseEvery > 0, finished || entry.done % entry.pauseEvery == 0 {
+            paused = true
+            programmedPauseLog.append(printLogEntries.count)
         }
     }
 
@@ -227,7 +271,10 @@ extension VirtualPrinter {
         spoiledCount += 1
         advanceMedia(labels: 1, lengthDots: queued[0].label.heightDots)
         queued[0].remaining -= 1
-        if queued[0].remaining <= 0 { queued.removeFirst() }
+        if queued[0].remaining <= 0 {
+            queued.removeFirst()
+            if queued.isEmpty { advanceLog.append(printLogEntries.count) }
+        }
     }
 
     private func trigger(_ planned: ScheduledFault) {

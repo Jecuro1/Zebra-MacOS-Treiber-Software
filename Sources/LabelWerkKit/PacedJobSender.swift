@@ -33,12 +33,21 @@ public struct PacedJobOptions: Sendable, Hashable {
     /// Aufeinanderfolgende unbeantwortete `~HS`-Abfragen während des Auftrags, ab denen die Verbindung
     /// als unterbrochen gilt.
     public var maxSilentPolls: Int
+    /// Vorauslauf: Das nächste Format geht hinaus, sobald das vorige zu drucken begonnen hat (höchstens
+    /// eins druckt, eins wartet). So druckt der Drucker durch, statt nach jedem Format das Auftragsende
+    /// zu sehen (Abreißmodus: Vorschub und Rückzug je Etikett). `false` = immer nur ein Format im
+    /// Drucker (früheres Verhalten).
+    public var lookahead: Bool
+    /// Abfrageabstand, solange Formate im Drucker sind (höchstens ``pollInterval``): Das nächste Format
+    /// muss ankommen, bevor das druckende fertig ist.
+    public var lookaheadPollInterval: Duration
 
     public init(pollInterval: Duration = .milliseconds(250), waitPollInterval: Duration = .seconds(2),
                 statusTimeout: Duration = .seconds(3), reprintInterruptedLabel: Bool = true,
                 reprintAfterError: Int = 0,
                 resumeAfterRecovery: Bool = true, maxReconnectAttempts: Int = 6,
-                reconnectDelay: Duration = .seconds(2), maxSilentPolls: Int = 5) {
+                reconnectDelay: Duration = .seconds(2), maxSilentPolls: Int = 5,
+                lookahead: Bool = true, lookaheadPollInterval: Duration = .milliseconds(100)) {
         self.pollInterval = pollInterval
         self.waitPollInterval = waitPollInterval
         self.statusTimeout = statusTimeout
@@ -48,6 +57,8 @@ public struct PacedJobOptions: Sendable, Hashable {
         self.maxReconnectAttempts = max(0, maxReconnectAttempts)
         self.reconnectDelay = reconnectDelay
         self.maxSilentPolls = max(1, maxSilentPolls)
+        self.lookahead = lookahead
+        self.lookaheadPollInterval = lookaheadPollInterval
     }
 
     public static let standard = PacedJobOptions()
@@ -240,9 +251,13 @@ public final class PacedJobReprintChoice: @unchecked Sendable {
 ///    bei EPL/CPCL geht der Auftrag wie bisher in einem Stück (``PacedJobEvent/unpaced(_:)``).
 /// 2. Kopf (``PacedJobPlan/prologue``) samt `^XA^JZY^XZ` senden – mit „Aufträge vor dem Drucken
 ///    abbrechen“ wie ``PrinterClient/sendJob(_:cancelPrefixLength:delayMilliseconds:)`` in zwei Teilen.
-/// 3. Je druckendem Format: warten, bis der Drucker leer und bereit ist (`formats in receive buffer`
-///    = 0, `labels remaining` = 0, kein Fehler), dann senden. So liegt nie mehr als ein Format im
-///    Drucker. Fortschritt aus `labels remaining` (auch bei `^PQ` > 1).
+/// 3. Je druckendem Format mit Vorauslauf (``PacedJobOptions/lookahead``, wie das CUPS-Backend): Es
+///    geht hinaus, sobald der Drucker leer und bereit ist oder das vorige Format zu drucken begonnen
+///    hat und keins wartet (`formats in receive buffer` = 0, `labels remaining` > 0, kein Fehler, keine
+///    Pause). Höchstens eins druckt, eins wartet (``PacedFlightState``) – so druckt der Drucker durch,
+///    statt nach jedem Format das Auftragsende zu sehen (Abreißmodus: Vorschub und Rückzug je
+///    Etikett). Fortschritt aus `labels remaining` (auch bei `^PQ` > 1); ein Format ist fertig, wenn
+///    das nächste beginnt bzw. der Drucker leer ist.
 /// 4. Papier/Farbband leer, Kopf offen, Pause: ``PacedJobEvent/waiting(_:printed:total:)``, alle 2 s
 ///    prüfen; danach ``PacedJobEvent/resumed(printed:total:)``. Das unterbrochene Etikett druckt der
 ///    Drucker wegen `^JZY` selbst erneut. Pausiert er nach dem Fehler, folgt `~PS`.
@@ -254,9 +269,10 @@ public final class PacedJobReprintChoice: @unchecked Sendable {
 ///    solchen Status eines Fehlers (bis zum nächsten störungsfreien Status)
 ///    ``PacedJobEvent/reprintSuggested(labels:completed:cause:)`` mit den letzten `n` fertigen
 ///    Etiketten; beim Beheben gilt die Auswahl aus ``PacedJobReprintChoice`` bzw. der Vorschlag. Sobald
-///    der Drucker für das nächste Format bereit ist (das unterbrochene Etikett druckt er wegen `^JZY`
-///    selbst erneut), gehen diese Etiketten in Auftragsreihenfolge als ihre druckenden Formate mit
-///    Menge 1 und ohne Pause hinaus (``PacedJobPlan/reprintSegments(forLabels:)``,
+///    alle Etiketten bis zum Fehler fertig sind und der Drucker Platz hat (das unterbrochene Etikett
+///    druckt er wegen `^JZY` selbst erneut, ein wartendes Format druckt davor), gehen diese Etiketten
+///    in Auftragsreihenfolge als ihre druckenden Formate ohne Pause hinaus
+///    (``PacedJobPlan/reprintSegments(forLabels:)``,
 ///    ``PacedJobEvent/reprinting(index:total:)``), danach der Rest des Auftrags – auch wenn der Sensor
 ///    das Papierende erst nach dem fertigen Format meldet. Nach dem letzten Format wartet der Sender
 ///    auf eine zweite störungsfreie Statusmeldung: Endet die Rolle genau mit dem letzten Etikett,
@@ -265,12 +281,13 @@ public final class PacedJobReprintChoice: @unchecked Sendable {
 /// 8. Verbindungsabbruch: neu verbinden (mit wachsendem Abstand). Meldet der Drucker danach Formate
 ///    oder Restetiketten, hat er seinen Puffer behalten: weiter warten. Ist er leer, entscheidet der
 ///    Merker (sobald der Drucker bereit ist): vorhanden → er hat inzwischen fertig gedruckt, nichts
-///    wiederholen; fehlt → er wurde neu gestartet: Kopf samt `^JZY` und die zuletzt gemeldeten
-///    restlichen Exemplare erneut senden (auch ohne vorherigen Fehler) – mitten in einer Pause- bzw.
-///    Schnittgruppe zuerst bis zur nächsten Grenze, dann der Rest
-///    (``PacedJobPlan/Segment/forResend(remaining:)``). Meldet er den Merker nicht,
-///    wird nichts automatisch wiederholt (``PacedJobEvent/uncertain(labels:)``). Ein nur teilweise
-///    gesendetes Format verwirft `~JX`, dann geht es erneut hinaus.
+///    wiederholen; fehlt → er wurde neu gestartet: Vom druckenden Format zählt, was zuletzt als
+///    gedruckt gemeldet war; Kopf samt `^JZY`, dann dessen restliche Exemplare und das wartende Format
+///    ganz erneut senden (auch ohne vorherigen Fehler) – mitten in einer Pause- bzw. Schnittgruppe
+///    zuerst bis zur nächsten Grenze, dann der Rest (``PacedJobPlan/Segment/forResend(remaining:)``).
+///    Meldet er den Merker nicht, wird nichts automatisch wiederholt
+///    (``PacedJobEvent/uncertain(labels:)``). Ein nur teilweise gesendetes Format verwirft `~JX`, dann
+///    geht es erneut hinaus; ein vollständig angekommenes nicht.
 public struct PacedJobSender: Sendable {
     public let client: PrinterClient
     public var options: PacedJobOptions
@@ -338,6 +355,95 @@ public struct PacedJobSender: Sendable {
     }
 }
 
+// MARK: - Vorauslauf
+
+/// Ein Format im Drucker aus Sicht des Vorauslaufs – wie `lwb_flight_state` im CUPS-Backend
+/// (`Driver/backend/lwb_core.c`, ARCHITECTURE.md §10 „Vorauslauf“). Höchstens ``lookahead`` Formate
+/// sind zugleich im Drucker: eins druckt, eins wartet.
+///
+/// `~HS` meldet `formats in receive buffer` (empfangene, noch nicht begonnene Formate) und
+/// `labels remaining in batch` (Rest der Menge, die gerade gedruckt wird). Ein Format verlässt den
+/// Puffer, wenn es zu drucken beginnt. Ein gerade gesendetes Format ist evtl. noch nicht gezählt
+/// (``fresh``): Erst die nächste Antwort entscheidet über „schon fertig“.
+struct PacedFlightState: Sendable, Hashable {
+    /// Höchstzahl der Formate im Drucker (eins druckt, eins wartet).
+    static let lookahead = 2
+
+    var quantity: Int
+    /// Zuletzt gemeldete Restexemplare (gilt, sobald ``started``).
+    var remaining: Int
+    /// Hat zu drucken begonnen (nicht mehr im Puffer, Restexemplare gehören zu ihm).
+    var started = false
+    /// Wurde im Puffer gezählt.
+    var queued = false
+    /// Gerade gesendet, noch keine Antwort ausgewertet.
+    var fresh = true
+
+    init(quantity: Int) {
+        self.quantity = max(1, quantity)
+        self.remaining = self.quantity
+    }
+
+    /// Bereits gedruckte Exemplare.
+    var printed: Int { started ? max(0, quantity - remaining) : 0 }
+
+    /// Wertet eine `~HS`-Antwort aus; liefert die Zahl der vorn fertig gewordenen Formate (die der
+    /// Aufrufer zählt und entfernt).
+    static func apply(_ flights: inout [PacedFlightState], status: HostStatus) -> Int {
+        guard !flights.isEmpty else { return 0 }
+        let inBuffer = status.formatsInReceiveBuffer
+        let remaining = status.labelsRemainingInBatch
+        var done = 0
+        if flights.count == 1 || !flights[0].started {
+            if flights[0].started {
+                if remaining > 0 {
+                    flights[0].remaining = min(remaining, flights[0].quantity)
+                } else {
+                    done = 1
+                }
+            } else if inBuffer > 0 {
+                flights[0].queued = true          // wartet im Puffer
+            } else if remaining > 0 {
+                flights[0].started = true
+                flights[0].remaining = min(remaining, flights[0].quantity)
+            } else if flights[0].queued || !flights[0].fresh {
+                done = 1                          // nicht mehr im Puffer, kein Rest: fertig
+            }
+            // sonst: gerade gesendet und evtl. noch nicht gezählt – die nächste Antwort entscheidet
+        } else {
+            if inBuffer > 0 {
+                flights[1].queued = true          // das jüngere wartet
+                if remaining > 0 {
+                    flights[0].remaining = min(remaining, flights[0].quantity)
+                } else {
+                    done = 1
+                }
+            } else if remaining > 0 {
+                if flights[1].queued || !flights[1].fresh || remaining > flights[0].remaining {
+                    done = 1                      // das jüngere hat begonnen, das ältere ist fertig
+                    flights[1].started = true
+                    flights[1].remaining = min(remaining, flights[1].quantity)
+                }
+                // sonst: das jüngere ist evtl. noch nicht gezählt und das ältere druckt noch
+            } else {
+                done = flights[1].queued || !flights[1].fresh ? 2 : 1
+            }
+        }
+        for index in done..<flights.count { flights[index].fresh = false }
+        return done
+    }
+
+    /// Darf ein weiteres Format hinaus? Ohne Format im Drucker: wenn er leer ist; sonst, wenn das
+    /// (einzige) Format druckt und nichts wartet. Fehler und Pausen prüft der Aufrufer.
+    static func slot(_ flights: [PacedFlightState], status: HostStatus) -> Bool {
+        if flights.isEmpty {
+            return status.formatsInReceiveBuffer == 0 && status.labelsRemainingInBatch == 0
+        }
+        guard flights.count < lookahead else { return false }
+        return flights[0].started && status.formatsInReceiveBuffer == 0 && status.labelsRemainingInBatch > 0
+    }
+}
+
 // MARK: - Ablauf eines Auftrags
 
 /// Zustand eines laufenden Auftrags (nur innerhalb eines Tasks benutzt).
@@ -349,7 +455,38 @@ private final class PacedJobRun {
     let characters: ControlCharacters
     let reprintChoice: PacedJobReprintChoice?
 
-    /// Vollständig gedruckte Etiketten früherer Segmente.
+    /// Ein gesendetes (bzw. gerade gesendetes) Format.
+    private struct Flight {
+        /// Wie gesendet (ggf. mit angepasster Menge).
+        var segment: PacedJobPlan.Segment
+        /// Nachdruck (zählt nicht zum Fortschritt des Auftrags).
+        var reprint: Bool
+        var state: PacedFlightState
+        /// Vollständig gesendet.
+        var written = false
+
+        init(segment: PacedJobPlan.Segment, reprint: Bool) {
+            self.segment = segment
+            self.reprint = reprint
+            self.state = PacedFlightState(quantity: segment.quantity)
+        }
+    }
+
+    /// Wofür ``waitForSlot(_:)`` wartet.
+    private enum WaitMode {
+        /// Platz für das nächste Format (Vorauslauf).
+        case next
+        /// Alles gedruckt, Drucker leer.
+        case drain
+        /// Auftragsende: wie `drain`, mit Nachdruck zweimal „leer“.
+        case final
+    }
+
+    /// Formate im Drucker, älteste zuerst (höchstens ``PacedFlightState/lookahead``).
+    private var flights: [Flight] = []
+    /// Nach einem Neustart des Druckers erneut zu sendende Formate (vor allem anderen).
+    private var resendQueue: [Flight] = []
+    /// Vollständig gedruckte Etiketten des Auftrags (fertige Formate).
     private var completed = 0
     /// Zuletzt gemeldeter Fortschritt.
     private var reported = -1
@@ -359,8 +496,6 @@ private final class PacedJobRun {
     private var faultSeen = false
     /// Letzter verstandener Status.
     private var lastStatus: HostStatus?
-    /// Zuletzt gemeldete Restexemplare des Segments im Drucker.
-    private var seenRemaining = 0
 
     /// Neustart-Merker dieses Senders (das CUPS-Backend nutzt `R:LWJOB.GRF`).
     static let markerPath = "R:LWAPP.GRF"
@@ -377,9 +512,17 @@ private final class PacedJobRun {
 
     /// Laufender Papier-/Farbbandfehler: bis dahin fertige Etiketten (`nil` = kein solcher Fehler).
     private var reprintEpisode: Int?
-    /// Nach dem behobenen Fehler nachzudruckende Etiketten (1-basiert), sobald das Format im Drucker
-    /// fertig ist.
+    /// Nach dem behobenen Fehler nachzudruckende Etiketten (1-basiert).
     private var pendingReprint: [Int] = []
+    /// Der Nachdruck beginnt erst, wenn so viele Etiketten des Auftrags fertig sind (Stand beim Fehler).
+    private var reprintAnchor = 0
+    /// Noch zu sendende Formate des laufenden Nachdrucks.
+    private var reprintQueue: [PacedJobPlan.Segment] = []
+    /// Ein Nachdruck läuft (bis sein letztes Format fertig ist).
+    private var reprintRunOpen = false
+    /// Etiketten des laufenden Nachdrucks bzw. davon fertige.
+    private var reprintCount = 0
+    private var reprintDone = 0
     /// Bisher nachgedruckte Etiketten.
     private var reprinted = 0
     /// Zuletzt gemeldetes Nachdruck-Etikett im laufenden Nachdruck.
@@ -396,6 +539,8 @@ private final class PacedJobRun {
     }
 
     private var total: Int { plan.totalLabels }
+
+    private var reprintEnabled: Bool { options.reprintAfterError > 0 || reprintChoice != nil }
 
     private func command(_ zpl: ZPLCommand) -> Data {
         Data(zpl.rendered(with: characters).utf8)
@@ -425,27 +570,13 @@ private final class PacedJobRun {
             }
             report(0)
             for segment in plan.segments {
-                // Nachdrucke „sobald der Drucker für das nächste Format bereit ist“ (wie das Backend):
-                // auch ein Papierende, das der Sensor erst nach dem fertigen Format meldet, wird so vor
-                // dem nächsten Etikett nachgedruckt.
-                repeat {
-                    try await awaitIdleBeforeSending()
-                } while try await printPendingReprints()
-                try await printSegment(segment, checkIdle: false) { [unowned self] in self.report(self.completed + $0) }
-                completed += segment.quantity
-                report(completed)
+                // Downloads (Grafiken, Schriften) erst in einen leeren Drucker.
+                try await readyForNext(options.lookahead && containsDownload(segment) ? .drain : .next)
+                try await launch(Flight(segment: segment, reprint: false))
             }
-            if options.reprintAfterError > 0 || reprintChoice != nil {
-                // Endet die Rolle mit dem letzten Etikett, meldet mancher Drucker „Papier leer“ erst
-                // eine Abfrage später: zwei störungsfreie Statusmeldungen im Abstand `pollInterval`
-                // abwarten (die erste lieferte das letzte Format), dann ggf. nachdrucken.
-                repeat {
-                    try await Task.sleep(for: options.pollInterval)
-                    try await awaitIdleBeforeSending()
-                } while try await printPendingReprints()
-            } else {
-                _ = try await printPendingReprints()
-            }
+            // Alles gedruckt; mit Nachdruck zweimal „leer“ (endet die Rolle mit dem letzten Etikett, meldet
+            // mancher Drucker „Papier leer“ erst eine Abfrage später), Nachdrucke dazwischen.
+            try await readyForNext(.final)
             if !plan.epilogue.isEmpty {
                 let epilogue = plan.epilogue
                 try await withReconnect { [client] in try await client.send(epilogue) }
@@ -456,7 +587,7 @@ private final class PacedJobRun {
         } catch {
             if error is CancellationError || Task.isCancelled {
                 await cancelOnPrinter()
-                onEvent(.cancelled(printed: completedEstimate, total: total))
+                onEvent(.cancelled(printed: min(total, max(reported, jobPrinted)), total: total))
                 throw CancellationError()
             }
             throw error
@@ -465,49 +596,249 @@ private final class PacedJobRun {
         return PacedJobResult(printed: total, total: total, paced: true, uncertain: uncertain, reprinted: reprinted)
     }
 
+    /// Enthält das Segment einen Download (`~DG`, `~DY`) vor seinem Format?
+    private func containsDownload(_ segment: PacedJobPlan.Segment) -> Bool {
+        let bytes = [UInt8](segment.data)
+        let control = characters.controlPrefix
+        guard bytes.count >= 3 else { return false }
+        for index in 0..<(bytes.count - 2) where bytes[index] == control {
+            let a = bytes[index + 1] & 0xDF, b = bytes[index + 2] & 0xDF
+            if a == UInt8(ascii: "D") && (b == UInt8(ascii: "G") || b == UInt8(ascii: "Y")) { return true }
+        }
+        return false
+    }
+
+    // MARK: Fortschritt
+
+    /// Gedruckte Etiketten des Auftrags: fertige Formate und die gedruckten Exemplare der Formate im
+    /// Drucker.
+    private var jobPrinted: Int {
+        completed + flights.filter { !$0.reprint }.reduce(0) { $0 + $1.state.printed }
+    }
+
+    private func report(_ printed: Int) {
+        let value = min(total, max(0, printed))
+        guard value > reported else { return }
+        reported = value
+        onEvent(.progress(printed: value, total: total))
+    }
+
+    private func reportProgress() {
+        if let first = flights.first, first.reprint {
+            reportReprint(reprintDone + first.state.printed)
+        }
+        report(jobPrinted)
+    }
+
+    /// Meldet „Nachdruck k von n“ für das Etikett nach `finished` fertigen Nachdrucken (übersprungene
+    /// Etiketten – zwischen zwei Abfragen gedruckt – mit).
+    private func reportReprint(_ finished: Int) {
+        guard reprintCount > 0 else { return }
+        let index = min(reprintCount, max(1, finished + 1))
+        while reprintReported < index {
+            reprintReported += 1
+            onEvent(.reprinting(index: reprintReported, total: reprintCount))
+        }
+    }
+
+    // MARK: Formate im Drucker
+
+    /// Wertet `status` für die Formate im Drucker aus und zählt fertige.
+    private func applyStatus(_ status: HostStatus) {
+        var states = flights.map(\.state)
+        let done = PacedFlightState.apply(&states, status: status)
+        for index in states.indices { flights[index].state = states[index] }
+        for _ in 0..<done { completeFirst() }
+    }
+
+    /// Das älteste Format ist fertig gedruckt: zählen und entfernen.
+    private func completeFirst() {
+        let flight = flights.removeFirst()
+        let quantity = flight.state.quantity
+        if flight.reprint {
+            reprintDone += quantity
+            reprinted += quantity
+            reportReprint(reprintDone)
+            closeReprintRunIfDone()
+        } else {
+            completed += quantity
+        }
+        // Auch ein Format, das zwischen zwei Abfragen ganz gedruckt wurde, erscheint im Fortschritt.
+        reportProgress()
+    }
+
+    /// Sendet `flight` als jüngstes Format (der Aufrufer hat Platz festgestellt); vorher beim ersten Mal
+    /// den Neustart-Merker.
+    private func launch(_ flight: Flight) async throws {
+        try await armIfNeeded()
+        var flight = flight
+        flight.state = PacedFlightState(quantity: flight.segment.quantity)
+        flight.written = false
+        flights.append(flight)
+        reportProgress()
+        while true {
+            do {
+                try await client.send(flight.segment.data)
+                flights[flights.count - 1].written = true
+                flights[flights.count - 1].state.fresh = true
+                return
+            } catch where Self.isConnectionError(error) {
+                // Wiederherstellen sendet ein nicht (vollständig) angekommenes Format selbst erneut bzw.
+                // merkt es nach einem Neustart zum erneuten Senden vor.
+                try await recover(after: error)
+                return
+            }
+        }
+    }
+
+    /// Wartet auf einen Platz im Drucker und sendet davor, was Vorrang hat: nach einem Neustart erneut
+    /// zu sendende Formate, dann vorgemerkte Nachdrucke (je Format wieder mit Vorauslauf).
+    private func readyForNext(_ mode: WaitMode) async throws {
+        while true {
+            try await waitForSlot(mode)
+            if !resendQueue.isEmpty {
+                try await launch(resendQueue.removeFirst())
+                continue
+            }
+            if !reprintQueue.isEmpty || reprintCanStart {
+                try await reprintStep()
+                continue
+            }
+            return
+        }
+    }
+
+    /// Muss vor dem nächsten Format des Auftrags etwas anderes hinaus (Wiederholung, Nachdruck)?
+    private var priorityWork: Bool {
+        !resendQueue.isEmpty || !reprintQueue.isEmpty || reprintCanStart
+    }
+
+    /// Fragt `~HS` ab, zählt fertige Formate, meldet Fortschritt und Wartegründe und wartet, bis ein
+    /// Format hinaus darf (kein Fehler, keine Pause – auch keine gewollte nach `^PQq,p,0,N`) bzw. – ohne
+    /// etwas zu senden – bis der Drucker leer ist.
+    private func waitForSlot(_ mode: WaitMode) async throws {
+        var idleStreak = 0
+        var silent = 0
+        while true {
+            try Task.checkCancellation()
+            let answer: HostStatus?
+            do {
+                answer = try await client.hostStatus(characters: characters, timeout: options.statusTimeout)
+            } catch where Self.isConnectionError(error) {
+                try await recover(after: error)
+                idleStreak = 0
+                continue
+            }
+            guard let status = answer else {
+                silent += 1
+                if silent >= options.maxSilentPolls {
+                    silent = 0
+                    idleStreak = 0
+                    try await recover(after: PrinterClientError.noResponse("Statusabfrage (~HS)"))
+                } else {
+                    try await Task.sleep(for: options.pollInterval)
+                }
+                continue
+            }
+            silent = 0
+            lastStatus = status
+            applyStatus(status)
+            let blocked = try await handleReasons(status)
+            reportProgress()
+            let busy = status.formatsInReceiveBuffer > 0 || status.labelsRemainingInBatch > 0
+                || status.partialFormatInProgress
+            let idle = blocked == nil && flights.isEmpty && !busy
+            idleStreak = idle ? idleStreak + 1 : 0
+            if mode == .next || priorityWork {
+                if blocked == nil, options.lookahead || flights.isEmpty, !status.partialFormatInProgress,
+                   PacedFlightState.slot(flights.map(\.state), status: status) {
+                    return
+                }
+            } else {
+                let needed = mode == .final && reprintEnabled ? 2 : 1
+                if idle && idleStreak >= needed { return }
+            }
+            let delay = blocked ?? (flights.isEmpty ? options.pollInterval
+                                                    : min(options.pollInterval, options.lookaheadPollInterval))
+            try await Task.sleep(for: delay)
+        }
+    }
+
+    /// Wartegründe aus `status`: Nachdruck vorschlagen, Ereignisse melden, nach einem behobenen Fehler
+    /// `~PS`. Liefert die Wartezeit bis zur nächsten Abfrage, solange etwas den Druck aufhält (`nil` =
+    /// nichts hält ihn auf).
+    private func handleReasons(_ status: HostStatus) async throws -> Duration? {
+        if let fault = PacedJobWaitReason.reprintFault(in: status) {
+            // Aus den Merkern, nicht aus dem vorrangigen Grund: Kopf offen und Papier leer zugleich
+            // (Rolle wird gerade gewechselt) löst den Nachdruck ebenfalls aus.
+            noteFault(fault)
+        }
+        if let reason = PacedJobWaitReason.reason(for: status) {
+            if reason.isFault { faultSeen = true }
+            if reason == .paused, faultSeen, options.resumeAfterRecovery {
+                // Fehler behoben, der Drucker steht aber noch pausiert: fortsetzen.
+                faultSeen = false
+                try await client.send(command(ZPL.resume()))
+                onEvent(.resumeSent)
+                return options.pollInterval
+            }
+            if waitingReason != reason {
+                waitingReason = reason
+                onEvent(.waiting(reason, printed: min(total, max(reported, jobPrinted)), total: total))
+            }
+            return reason == .labelWaitingToBePeeled ? options.pollInterval : options.waitPollInterval
+        }
+        faultSeen = false
+        faultCleared()
+        if waitingReason != nil {
+            waitingReason = nil
+            onEvent(.resumed(printed: min(total, max(reported, jobPrinted)), total: total))
+        }
+        return nil
+    }
+
     // MARK: Nachdruck nach Papier-/Farbbandende
 
-    /// Druckt die nach einem behobenen Fehler gewählten Etiketten erneut (in Auftragsreihenfolge, je
-    /// Etikett sein Format mit Menge 1). Tritt währenddessen ein neuer Fehler auf, folgt dessen Auswahl
-    /// danach.
-    /// - Returns: `true`, wenn etwas nachgedruckt (bzw. eine Auswahl abgearbeitet) wurde.
-    @discardableResult
-    private func printPendingReprints() async throws -> Bool {
-        var didWork = false
-        while !pendingReprint.isEmpty {
-            didWork = true
+    /// Kann der vorgemerkte Nachdruck beginnen? Erst, wenn alle Etiketten bis zum Fehler fertig sind
+    /// (ein wartendes Format druckt davor) und kein anderer Nachdruck mehr läuft.
+    private var reprintCanStart: Bool {
+        reprintQueue.isEmpty && !reprintRunOpen && !pendingReprint.isEmpty && completed >= reprintAnchor
+            && !flights.contains { $0.reprint }
+    }
+
+    /// Nächster Schritt eines Nachdrucks (ein Platz im Drucker ist frei): die gewählten Etiketten in
+    /// Auftragsreihenfolge als ihre Formate (``PacedJobPlan/reprintSegments(forLabels:)``) vormerken
+    /// bzw. das nächste davon senden.
+    private func reprintStep() async throws {
+        if reprintQueue.isEmpty {
             let labels = pendingReprint
             pendingReprint = []
             let segments = plan.reprintSegments(forLabels: labels)
             let count = segments.reduce(0) { $0 + $1.quantity }
-            guard count > 0 else { continue }
+            guard count > 0 else { return }
+            reprintQueue = segments
+            reprintCount = count
+            reprintDone = 0
             reprintReported = 0
-            var done = 0
-            for segment in segments {
-                let base = done
-                try await printSegment(segment) { [unowned self] in self.reportReprint(base + $0, of: count) }
-                done += segment.quantity
-            }
-            reprinted += count
-            onEvent(.reprinted(labels: count))
+            reprintRunOpen = true
         }
-        return didWork
+        try await launch(Flight(segment: reprintQueue.removeFirst(), reprint: true))
     }
 
-    /// Meldet „Nachdruck k von n“ für das Etikett nach `finished` fertigen Nachdrucken.
-    private func reportReprint(_ finished: Int, of count: Int) {
-        let index = min(count, max(1, finished + 1))
-        guard index > reprintReported else { return }
-        reprintReported = index
-        onEvent(.reprinting(index: index, total: count))
+    /// Nach einem fertigen Nachdruck-Format: Ist der ganze Nachdruck gedruckt, ``PacedJobEvent/reprinted(labels:)``.
+    private func closeReprintRunIfDone() {
+        guard reprintRunOpen, reprintQueue.isEmpty, !flights.contains(where: \.reprint),
+              !resendQueue.contains(where: \.reprint) else { return }
+        reprintRunOpen = false
+        onEvent(.reprinted(labels: reprintCount))
     }
 
     /// Ein Status mit Papier-/Farbbandende (``PacedJobWaitReason/reprintFault(in:)``): Beginnt damit ein
     /// solcher Fehler, den Nachdruck vorschlagen.
     private func noteFault(_ reason: PacedJobWaitReason) {
         guard reason.triggersReprint, reprintEpisode == nil else { return }
-        guard options.reprintAfterError > 0 || reprintChoice != nil else { return }
-        let done = min(total, max(reported, completed))
+        guard reprintEnabled else { return }
+        let done = min(total, jobPrinted)
         reprintEpisode = done
         reprintChoice?.select(nil)
         onEvent(.reprintSuggested(labels: PacedJobPlan.lastLabels(options.reprintAfterError, of: done), completed: done,
@@ -520,104 +851,9 @@ private final class PacedJobRun {
         reprintEpisode = nil
         let chosen = reprintChoice?.take() ?? PacedJobPlan.lastLabels(options.reprintAfterError, of: done)
         let valid = chosen.filter { (1...max(1, done)).contains($0) && done > 0 }
+        guard !valid.isEmpty else { return }
         pendingReprint = Array(Set(pendingReprint + valid)).sorted()
-    }
-
-    /// Zuletzt gemeldeter Stand (für den Abbruch).
-    private var completedEstimate: Int { max(completed, reported) }
-
-    // MARK: Segment
-
-    private enum WaitOutcome {
-        case done
-        /// Verbindung verloren, nachdem das Segment gesendet war.
-        case connectionLost(Error)
-    }
-
-    /// Wartet auf einen leeren, bereiten Drucker, sendet das Segment und wartet, bis es gedruckt ist.
-    /// `progress` erhält die fertigen Exemplare dieses Segments (für Fortschritt bzw. Nachdruck).
-    /// `checkIdle == false`: Der Aufrufer hat gerade einen leeren, bereiten Drucker festgestellt.
-    private func printSegment(_ segment: PacedJobPlan.Segment, checkIdle: Bool = true,
-                              progress: @escaping (Int) -> Void) async throws {
-        // Erst senden, wenn der Drucker nichts anderes mehr druckt (auch keinen fremden Auftrag).
-        if checkIdle {
-            try await awaitIdleBeforeSending()
-        }
-        try await armIfNeeded()
-        var pending: PacedJobPlan.Segment? = segment
-        var inPrinter = segment
-        var alreadyPrinted = 0
-        // Nach einem Neustart mitten in einer Pause-/Schnittgruppe: weitere Teile des Rests
-        // (``PacedJobPlan/Segment/forResend(remaining:)``), gesendet, sobald der vorige gedruckt ist.
-        var follow: [PacedJobPlan.Segment] = []
-        seenRemaining = segment.quantity
-        while true {
-            if let toSend = pending {
-                do {
-                    try await client.send(toSend.data)
-                    pending = nil
-                    inPrinter = toSend
-                    seenRemaining = toSend.quantity
-                } catch where Self.isConnectionError(error) {
-                    try await reconnect(after: error)
-                    // Was ist angekommen? Teilformat verwerfen und neu senden; liegt das Format
-                    // vollständig im Drucker, nicht doppelt senden. Wurde der Drucker neu gestartet,
-                    // vorher den Kopf (Einstellungen, ^JZY, Merker) erneut senden.
-                    let status = try await statusAfterReconnect()
-                    if status?.partialFormatInProgress == true {
-                        try await client.send(command(ZPLCommand(.tilde, "JX")))
-                    } else if let status, status.formatsInReceiveBuffer > 0 || status.labelsRemainingInBatch > 0 {
-                        pending = nil
-                        inPrinter = toSend
-                        seenRemaining = toSend.quantity
-                        continue
-                    } else if try await restartVerdict() == .restarted {
-                        try await resendHead()
-                    }
-                    onEvent(.resending(labels: toSend.quantity))
-                    continue
-                }
-            }
-            switch try await awaitSegment(inPrinter, alreadyPrinted: alreadyPrinted, progress: progress) {
-            case .done:
-                guard !follow.isEmpty else { return }
-                alreadyPrinted += inPrinter.quantity
-                pending = follow.removeFirst()
-            case .connectionLost(let error):
-                try await reconnect(after: error)
-                let status = try await statusAfterReconnect()
-                if let status, status.formatsInReceiveBuffer > 0 || status.labelsRemainingInBatch > 0
-                    || status.partialFormatInProgress {
-                    continue   // Format noch im Drucker: weiter warten.
-                }
-                // Drucker leer: fertig gedruckt oder neu gestartet? Der Merker entscheidet, nicht der
-                // letzte Wartegrund (eine Verbindung kann auch bei „Papier leer“ oder im Spendemodus
-                // abbrechen, während der Drucker seinen Puffer behält und danach allein weiterdruckt).
-                let remaining = min(inPrinter.quantity, max(1, seenRemaining))
-                switch try await restartVerdict() {
-                case .kept:
-                    guard !follow.isEmpty else { return }
-                    alreadyPrinted += inPrinter.quantity
-                    pending = follow.removeFirst()
-                case .unknown:
-                    uncertain += remaining
-                    onEvent(.uncertain(labels: remaining))
-                    guard !follow.isEmpty else { return }
-                    alreadyPrinted += inPrinter.quantity
-                    pending = follow.removeFirst()
-                case .restarted:
-                    try await resendHead()
-                    alreadyPrinted += inPrinter.quantity - remaining
-                    // Rest so geteilt, dass gewollte Pausen bzw. Schnitte (^PQq,p,0,N/Y) an derselben
-                    // Stelle im Auftrag bleiben; spätere Teile ohne erneutes ^ST (Uhr).
-                    let pieces = inPrinter.forResend(remaining: remaining)
-                    pending = pieces[0]
-                    follow.insert(contentsOf: pieces.dropFirst().map { $0.withoutClockFormats(characters: characters) },
-                                  at: 0)
-                    onEvent(.resending(labels: remaining))
-                }
-            }
-        }
+        reprintAnchor = max(reprintAnchor, done)
     }
 
     // MARK: Neustart-Merker
@@ -649,127 +885,145 @@ private final class PacedJobRun {
         }
     }
 
-    /// Nach dem Wiederverbinden mit leerem Drucker: neu gestartet? `^HW` bearbeitet der Drucker erst,
-    /// wenn er bereit ist – Fehler und Pausen werden dafür abgewartet (mit Wartegründen wie sonst).
-    private func restartVerdict() async throws -> RestartVerdict {
-        guard markerSupported else { return .unknown }
+    /// Nach dem Wiederverbinden: neu gestartet? Daten im Puffer bzw. ein Teilformat → behalten; sonst
+    /// der Merker. `^HW` bearbeitet der Drucker erst, wenn er bereit ist – Fehler und Pausen werden dafür
+    /// abgewartet (mit Wartegründen wie sonst). Verbindungsfehler gehen an den Aufrufer.
+    private func restartVerdict(first: HostStatus, hadPartial: Bool) async throws -> RestartVerdict {
+        if hadPartial { return .kept }
+        var status = first
+        var silent = 0
         while true {
-            switch try await awaitSegment(nil, alreadyPrinted: 0) {
-            case .done:
-                break
-            case .connectionLost(let error):
-                try await reconnect(after: error)
-                continue
-            }
-            do {
+            if status.formatsInReceiveBuffer > 0 || status.labelsRemainingInBatch > 0 { return .kept }
+            guard markerSupported else { return .unknown }
+            if let delay = try await handleReasons(status) {
+                try await Task.sleep(for: delay)
+            } else {
                 guard let listed = try await client.volatileMarkerExists(Self.markerPath, characters: characters,
                                                                          timeout: options.statusTimeout) else {
                     return .unknown
                 }
                 return listed ? .kept : .restarted
-            } catch where Self.isConnectionError(error) {
-                try await reconnect(after: error)
+            }
+            while true {
+                try Task.checkCancellation()
+                if let answer = try await client.hostStatus(characters: characters, timeout: options.statusTimeout) {
+                    status = answer
+                    lastStatus = answer
+                    break
+                }
+                silent += 1
+                if silent >= options.maxSilentPolls { throw PrinterClientError.noResponse("Statusabfrage (~HS)") }
+                try await Task.sleep(for: options.pollInterval)
             }
         }
+    }
+
+    /// Nach einem Verbindungsabbruch: neu verbinden, prüfen, ob der Drucker neu gestartet wurde, und das
+    /// Nötige erneut senden bzw. vormerken.
+    private func recover(after error: Error) async throws {
+        var lastError = error
+        while true {
+            // Gibt nach erfolglosen Versuchen auf (wirft).
+            try await reconnect(after: lastError)
+            do {
+                guard let first = try await client.hostStatus(characters: characters,
+                                                              timeout: options.statusTimeout) else {
+                    lastError = PrinterClientError.noResponse("Statusabfrage (~HS)")
+                    continue
+                }
+                lastStatus = first
+                let hadPartial = first.partialFormatInProgress
+                if hadPartial {
+                    // Teilformat im Drucker (beim Senden abgebrochen): nur dieses verwerfen.
+                    try await client.send(command(ZPLCommand(.tilde, "JX")))
+                }
+                let verdict = try await restartVerdict(first: first, hadPartial: hadPartial)
+                try await resume(after: verdict, first: first, hadPartial: hadPartial)
+                return
+            } catch where Self.isConnectionError(error) {
+                lastError = error
+            }
+        }
+    }
+
+    /// Nach dem Wiederverbinden je nach Neustart-Prüfung fortsetzen (`first`: erste Antwort nach dem
+    /// Verbinden, `hadPartial`: ein Teilformat wurde per `~JX` verworfen).
+    private func resume(after verdict: RestartVerdict, first: HostStatus, hadPartial: Bool) async throws {
+        if verdict == .restarted {
+            if !flights.isEmpty {
+                onEvent(.resending(labels: flightsToResend()))
+            }
+            // Kopf, ^JZY und Merker erneut; die Formate selbst gehen mit Vorrang über readyForNext.
+            try await resendHead()
+            return
+        }
+        // Behalten bzw. nicht prüfbar: Was im Drucker liegt, druckt er selbst – nichts erneut senden.
+        let tailIndex: Int? = flights.last?.written == false ? flights.count - 1 : nil
+        let writtenCount = flights.count - (tailIndex == nil ? 0 : 1)
+        if verdict == .unknown && writtenCount > 0 {
+            // Nicht raten: erneut senden könnte doppelt drucken, nicht senden Etiketten auslassen.
+            let missing = flights.prefix(writtenCount).reduce(0) {
+                $0 + ($1.state.started && $1.state.remaining > 0 ? $1.state.remaining : $1.state.quantity)
+            }
+            uncertain += missing
+            onEvent(.uncertain(labels: missing))
+        }
+        guard let tailIndex else { return }
+        // Beim Senden des jüngsten Formats abgebrochen. Angekommen ist es, wenn kein Teilformat verworfen
+        // wurde und der Drucker es meldet: allein im Drucker → Formate im Puffer oder Restetiketten;
+        // hinter einem druckenden Format → Formate im Puffer.
+        let busy = first.formatsInReceiveBuffer > 0 || first.labelsRemainingInBatch > 0
+        let arrived = !hadPartial && verdict == .kept && (writtenCount == 0 ? busy : first.formatsInReceiveBuffer > 0)
+        if !arrived {
+            onEvent(.resending(labels: flights[tailIndex].state.quantity))
+            try await client.send(flights[tailIndex].segment.data)
+        }
+        flights[tailIndex].written = true
+        flights[tailIndex].state.fresh = true
+    }
+
+    /// Der Drucker wurde neu gestartet (Puffer weg): Was von den Formaten im Drucker zuletzt als gedruckt
+    /// gemeldet war, zählt; der Rest jedes Formats (das druckende ab den zuletzt gemeldeten
+    /// Restexemplaren, das wartende ganz) kommt – in derselben Reihenfolge und vor noch nicht gesendete
+    /// Wiederholungen – auf die Liste der erneut zu sendenden, so geteilt, dass Pausen bzw. Schnitte an
+    /// ihrer Stelle im Auftrag bleiben (``PacedJobPlan/Segment/forResend(remaining:)``). Liefert die Zahl
+    /// der erneut zu sendenden Etiketten.
+    private func flightsToResend() -> Int {
+        var items: [Flight] = []
+        var count = 0
+        for flight in flights {
+            let quantity = flight.state.quantity
+            let remaining = min(quantity, flight.state.started && flight.state.remaining > 0
+                                    ? flight.state.remaining : quantity)
+            let printed = quantity - remaining
+            if printed > 0 {
+                if flight.reprint {
+                    reprintDone += printed
+                    reprinted += printed
+                } else {
+                    completed += printed
+                }
+            }
+            // Spätere Teile ohne erneutes ^ST (Uhr).
+            for (index, piece) in flight.segment.forResend(remaining: remaining).enumerated() {
+                let segment = index == 0 ? piece : piece.withoutClockFormats(characters: characters)
+                items.append(Flight(segment: segment, reprint: flight.reprint))
+            }
+            count += remaining
+        }
+        flights.removeAll()
+        count += resendQueue.reduce(0) { $0 + $1.segment.quantity }
+        resendQueue = items + resendQueue
+        reportProgress()
+        return count
     }
 
     /// Nach einem Neustart des Druckers: Kopf (mit `~JA`-Pause) samt `^JZY` und den Merker erneut senden.
     private func resendHead() async throws {
-        let head = self.head
-        let split = headSplit
-        let delay = headDelay
-        let marker = Self.markerPath
-        let characters = self.characters
-        try await withReconnect { [client] in
-            try await client.sendJob(head, cancelPrefixLength: split, delayMilliseconds: delay)
-            try await client.storeVolatileMarker(marker, characters: characters)
+        try await client.sendJob(head, cancelPrefixLength: headSplit, delayMilliseconds: headDelay)
+        if sessionArmed {
+            try await client.storeVolatileMarker(Self.markerPath, characters: characters)
         }
-    }
-
-    /// Wartet, bis der Drucker leer und bereit ist (vor dem Senden des nächsten Segments).
-    private func awaitIdleBeforeSending() async throws {
-        while true {
-            switch try await awaitSegment(nil, alreadyPrinted: 0) {
-            case .done: return
-            case .connectionLost(let error): try await reconnect(after: error)
-            }
-        }
-    }
-
-    /// Fragt `~HS` ab, bis der Drucker leer und bereit ist; meldet Fortschritt (für `segment`) und
-    /// Wartegründe. Mit `segment == nil` wird nur gewartet.
-    private func awaitSegment(_ segment: PacedJobPlan.Segment?, alreadyPrinted: Int,
-                              progress: ((Int) -> Void)? = nil) async throws -> WaitOutcome {
-        var silent = 0
-        while true {
-            try Task.checkCancellation()
-            let status: HostStatus?
-            do {
-                status = try await client.hostStatus(characters: characters, timeout: options.statusTimeout)
-            } catch where Self.isConnectionError(error) {
-                return .connectionLost(error)
-            }
-            guard let status else {
-                silent += 1
-                if silent >= options.maxSilentPolls {
-                    return .connectionLost(PrinterClientError.noResponse("Statusabfrage (~HS)"))
-                }
-                try await Task.sleep(for: options.pollInterval)
-                continue
-            }
-            silent = 0
-            lastStatus = status
-            let busy = status.formatsInReceiveBuffer > 0 || status.labelsRemainingInBatch > 0
-                || status.partialFormatInProgress
-            if let segment {
-                if status.formatsInReceiveBuffer > 0 {
-                    seenRemaining = segment.quantity
-                } else if status.labelsRemainingInBatch > 0 {
-                    seenRemaining = min(segment.quantity, status.labelsRemainingInBatch)
-                }
-                let started = status.formatsInReceiveBuffer == 0 && !status.partialFormatInProgress
-                let printedHere = started
-                    ? max(0, segment.quantity - min(segment.quantity, status.labelsRemainingInBatch)) : 0
-                progress?(alreadyPrinted + printedHere)
-            }
-            if let fault = PacedJobWaitReason.reprintFault(in: status) {
-                // Aus den Merkern, nicht aus dem vorrangigen Grund: Kopf offen und Papier leer
-                // zugleich (Rolle wird gerade gewechselt) löst den Nachdruck ebenfalls aus.
-                noteFault(fault)
-            }
-            if let reason = PacedJobWaitReason.reason(for: status) {
-                if reason.isFault { faultSeen = true }
-                if reason == .paused, faultSeen, options.resumeAfterRecovery {
-                    // Fehler behoben, der Drucker steht aber noch pausiert: fortsetzen.
-                    faultSeen = false
-                    try await client.send(command(ZPL.resume()))
-                    onEvent(.resumeSent)
-                    try await Task.sleep(for: options.pollInterval)
-                    continue
-                }
-                if waitingReason != reason {
-                    waitingReason = reason
-                    onEvent(.waiting(reason, printed: max(reported, completed), total: total))
-                }
-                try await Task.sleep(for: reason == .labelWaitingToBePeeled ? options.pollInterval : options.waitPollInterval)
-                continue
-            }
-            faultSeen = false
-            faultCleared()
-            if waitingReason != nil {
-                waitingReason = nil
-                onEvent(.resumed(printed: max(reported, completed), total: total))
-            }
-            if !busy { return .done }
-            try await Task.sleep(for: options.pollInterval)
-        }
-    }
-
-    private func report(_ printed: Int) {
-        let value = min(total, max(0, printed))
-        guard value > reported else { return }
-        reported = value
-        onEvent(.progress(printed: value, total: total))
     }
 
     // MARK: Verbindung
@@ -816,19 +1070,6 @@ private final class PacedJobRun {
             }
         }
         throw lastError
-    }
-
-    /// Status direkt nach dem Wiederverbinden (Verbindungsfehler hier gelten als erneuter Abbruch).
-    private func statusAfterReconnect() async throws -> HostStatus? {
-        while true {
-            do {
-                let status = try await client.hostStatus(characters: characters, timeout: options.statusTimeout)
-                if let status { lastStatus = status }
-                return status
-            } catch where Self.isConnectionError(error) {
-                try await reconnect(after: error)
-            }
-        }
     }
 
     /// `~JA`: leert den Drucker – in einem eigenen, nicht abgebrochenen Task.

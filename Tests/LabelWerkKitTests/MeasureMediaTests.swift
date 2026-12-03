@@ -7,9 +7,9 @@ import Testing
 @Suite("Etikett einmessen (~JC)")
 struct MeasureMediaTests {
 
-    /// Kurze Zeiten für Tests; großzügige Obergrenze, da ausgelastete CI-Rechner Tests sekundenlang anhalten.
+    /// Kurze Zeiten für Tests.
     static let fast = MediaMeasurementTiming(minimumWait: .milliseconds(30), pollInterval: .milliseconds(20),
-                                             unchangedSettle: .milliseconds(150), timeout: .seconds(20))
+                                             unchangedSettle: .milliseconds(150), timeout: .seconds(3))
 
     /// 50 × 30 mm-Auftrag (203 dpi: 400 × 240 Punkte) wie vom Treiber: `^PW`/`^LL` in jedem Format.
     static let job30mm = "^XA^PW400^LL240^FO20,20^A0N,30,30^FDLabelWerk^FS^XZ"
