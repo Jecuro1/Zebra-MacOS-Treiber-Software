@@ -16,6 +16,7 @@ struct StocksView: View {
     @State private var pendingDeletion: LabelStock?
     @State private var appeared = false
     @State private var isFetchingFromPrinter = false
+    @State private var confirmMeasurement = false
     @Namespace private var selectionNamespace
     @Namespace private var filterNamespace
 
@@ -76,7 +77,7 @@ struct StocksView: View {
                     reduceMotion: reduceMotion,
                     isFetching: isFetchingFromPrinter,
                     onCalibrate: { calibrate() },
-                    onAdopt: { adoptFromPrinter() },
+                    onAdopt: { confirmMeasurement = true },
                     onCreate: { createNew() },
                     onEdit: session.stock.isCustom ? { edit(session.stock) } : nil
                 )
@@ -138,6 +139,12 @@ struct StocksView: View {
             Button(tr("Abbrechen"), role: .cancel) {}
         } message: { stock in
             Text(deletionMessage(for: stock))
+        }
+        .alert(tr("Etikett einmessen?"), isPresented: $confirmMeasurement) {
+            Button(tr("Einmessen")) { adoptFromPrinter() }
+            Button(tr("Abbrechen"), role: .cancel) {}
+        } message: {
+            Text(tr("Der Drucker schiebt dafür einige Etiketten vor und misst die Länge."))
         }
     }
 
@@ -349,29 +356,29 @@ struct StocksView: View {
         Task { await session.perform(.calibrate) }
     }
 
-    /// Legt ein Format aus der gemeldeten Druckbreite (`~HI`/SGD) und der gemessenen Etikettenlänge
-    /// (`~HS`) an und öffnet es zur Prüfung im Editor.
+    /// „Etikett einmessen …“: misst die Länge des eingelegten Etiketts (`~JC`, `PrinterSession.measureMedia`)
+    /// und öffnet daraus ein Format zur Prüfung im Editor. Die gemeldete Länge allein (`~HS`) taugt dafür
+    /// nicht – der Treiber sendet `^LL` mit jedem Auftrag, der Drucker meldet also nur das eingestellte
+    /// Format. Die Breite stammt aus dem eingelegten Format; messen lässt sie sich nicht.
     private func adoptFromPrinter() {
         guard !isFetchingFromPrinter else { return }
         isFetchingFromPrinter = true
         Task {
-            // Immer frisch abfragen: Nach Kalibrieren oder Rollenwechsel wäre der zuletzt
-            // gepollte Status (bis zu ein Abfrageintervall alt) noch die alte Etikettenlänge.
-            await session.refresh()
+            let result = await session.measureMedia()
             isFetchingFromPrinter = false
-            let resolution = session.resolution
-            guard let widthDots = session.identity?.printWidthDots, widthDots > 0,
-                  let lengthDots = session.status?.hostStatus?.labelLengthDots, lengthDots > 0 else {
-                model.toast(tr("Keine Maße vom Drucker"),
-                            message: tr("Der Drucker hat Druckbreite oder Etikettenlänge nicht gemeldet. Kalibriere ihn und versuche es erneut."),
-                            style: .warning)
+            let media: DetectedMedia
+            switch result {
+            case .success(let value):
+                media = value
+            case .failure(let failure):
+                model.toast(tr("Einmessen fehlgeschlagen"), message: failure.message, style: .warning)
                 return
             }
-            let widthMM = (resolution.mm(fromDots: widthDots) * 10).rounded() / 10
-            let heightMM = (resolution.mm(fromDots: lengthDots) * 10).rounded() / 10
-            var tracking = session.saved.settings.tracking ?? session.stock.tracking
+            let widthMM = session.stock.widthMM
+            let heightMM = LabelSizing.rounded(media.heightMM)
+            var tracking = session.saved.settings.tracking ?? media.tracking ?? session.stock.tracking
             if tracking == .autoDetect { tracking = .gap }
-            let mediaType: MediaType? = session.status?.hostStatus.map {
+            let mediaType: MediaType? = media.mediaType ?? session.status?.hostStatus.map {
                 $0.thermalTransferMode ? MediaType.thermalTransfer : MediaType.directThermal
             }
             let stock = LabelStock(
@@ -481,14 +488,18 @@ private struct StocksCurrentStockCard: View {
                         } else {
                             Image(systemName: "arrow.down.doc")
                         }
-                        Text(tr("Vom Drucker übernehmen"))
+                        Text(tr("Etikett einmessen …"))
                     }
                 }
                 .buttonStyle(.labelWerkSecondary)
-                .disabled(isFetching || !session.supportsStatus)
-                .help(session.supportsStatus
-                      ? tr("Format aus gemeldeter Druckbreite und gemessener Etikettenlänge anlegen")
-                      : tr("Diese Verbindung kann keine Messwerte lesen (nur Senden)."))
+                .disabled(isFetching || !session.canMeasureMedia || session.isBusy)
+                .help(!session.supportsStatus
+                      ? tr("Diese Verbindung kann keine Messwerte lesen (nur Senden).")
+                      : session.saved.language != .zpl
+                          ? tr("Etiketten lassen sich nur mit ZPL einmessen.")
+                          : session.hasPrintJobActivity
+                              ? tr("Der Drucker druckt gerade – nach dem Auftrag erneut einmessen.")
+                              : tr("Misst die Länge des eingelegten Etiketts (der Drucker schiebt einige Etiketten vor) und legt daraus ein Format an – mit der Breite des eingelegten Formats."))
 
                 Button(action: onCreate) {
                     Label(tr("Neues Format …"), systemImage: "plus")
@@ -557,12 +568,14 @@ private struct StocksCurrentStockCard: View {
             let measured = session.resolution.mm(fromDots: lengthDots)
             let delta = abs(measured - stock.heightMM)
             if delta <= 2 {
+                // Die gemeldete Länge ist die eingestellte (^LL kommt mit jedem Auftrag) – gemessen ist sie
+                // nur direkt nach dem Kalibrieren bzw. Einmessen.
                 statusRow("ruler.fill", tint: Theme.ready,
-                          text: tr("Drucker misst %@ mm Länge – stimmt mit dem Format überein.",
+                          text: tr("Drucker meldet %@ mm Länge – wie das Format. Ob das Etikett so lang ist, zeigt „Etikett einmessen …“.",
                                    PrintPrefsFormat.number(measured)))
             } else {
                 statusRow("ruler.fill", tint: Theme.warning,
-                          text: tr("Drucker misst %@ mm Länge (Format: %@ mm) – bitte kalibrieren oder Format prüfen.",
+                          text: tr("Drucker meldet %@ mm Länge (Format: %@ mm) – Format prüfen oder Etikett einmessen.",
                                    PrintPrefsFormat.number(measured), PrintPrefsFormat.number(stock.heightMM)))
             }
         }

@@ -163,6 +163,25 @@ struct PrintPrefsPagePane: View {
                 }
             }
         }
+        // „Vom Drucker lesen“ bei Vorlage, Breite und Höhe misst das Etikett ein – erst nach Rückfrage.
+        .alert(tr("Etikett einmessen?"), isPresented: measurementConfirmation) {
+            Button(tr("Einmessen")) {
+                let editor = self.editor
+                let session = self.session
+                Task { await editor.measureMedia(session: session) }
+            }
+            Button(tr("Abbrechen"), role: .cancel) {}
+        } message: {
+            Text(tr("Der Drucker schiebt dafür einige Etiketten vor und misst die Länge."))
+        }
+    }
+
+    private var measurementConfirmation: Binding<Bool> {
+        let editor = self.editor
+        return Binding(
+            get: { editor.isConfirmingMeasurement },
+            set: { editor.isConfirmingMeasurement = $0 }
+        )
     }
 
     private var fitToLabelNote: String {

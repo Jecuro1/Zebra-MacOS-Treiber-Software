@@ -96,6 +96,14 @@ public actor VirtualPrinter: PrinterConnection {
     var ribbonOut = false
     var simulatedWarnings: PrinterWarningFlags = []
     var calibrationNeeded = false
+    /// Länge der eingelegten Etiketten in Punkten, die `~JC` misst (`nil` = Einstellung bleibt).
+    var physicalLabelLengthDots: Int?
+    /// Dauer einer Kalibrierung (`nil` = sofort), siehe ``setCalibrationTime(_:)``.
+    var calibrationTime: Duration?
+    /// Laufende Kalibrierung mit Dauer.
+    var calibrationTask: Task<Void, Never>?
+    /// Fehler, mit dem die nächste Kalibrierung endet (``failNextCalibration(with:)``).
+    var pendingCalibrationFault: Fault?
     var printed: [RenderedLabel] = []
     /// Empfangene, noch nicht (vollständig) gedruckte Formate – das erste ist ggf. gerade im Druck.
     var queued: [QueuedFormat] = []
@@ -158,6 +166,8 @@ public actor VirtualPrinter: PrinterConnection {
         self.labelCount = identity.initialLabelCount
         self.jsonEnabled = model.supports(.linkOS)
         self.sgdEnabled = model.supports(.linkOS) || model.supports(.sgd)
+        // Eingelegt sind Etiketten in der Länge des Standardformats (bis jemand anderes simuliert).
+        self.physicalLabelLengthDots = store.rawValue("zpl.label_length").flatMap { Int($0) }
     }
 
     /// Virtueller Drucker mit dem Standardmodell (ZD421t, 203 dpi).
@@ -414,7 +424,9 @@ public actor VirtualPrinter: PrinterConnection {
                               Int((model.printWidthMM * Double(resolution.dotsPerMM)).rounded()))
             store.force("ezpl.print_width", String(min(maximum, max(2, widthDots))))
         }
-        store.force("zpl.label_length", String(min(model.maxLabelLengthDots(resolution), max(1, lengthDots))))
+        let length = min(model.maxLabelLengthDots(resolution), max(1, lengthDots))
+        store.force("zpl.label_length", String(length))
+        physicalLabelLengthDots = tracking == .continuous ? nil : length
         switch tracking {
         case .continuous:
             store.force("ezpl.media_type", "continuous")
@@ -426,6 +438,36 @@ public actor VirtualPrinter: PrinterConnection {
             store.force("media.sense_mode", "gap")
         }
     }
+
+    /// Länge der eingelegten Etiketten in Punkten (`nil` = unbekannt): Die nächste Kalibrierung (`~JC`,
+    /// `~JG`, SGD `ezpl.manual_calibration`) stellt `zpl.label_length` (Feld `dddd` von `~HS`) darauf
+    /// ein – unabhängig davon, welche Länge Aufträge zuvor mit `^LL` gesetzt haben. ``loadMedia(widthDots:lengthDots:tracking:)``
+    /// setzt sie ebenfalls.
+    public func setPhysicalLabelLength(_ dots: Int?) {
+        physicalLabelLengthDots = dots.map { min(model.maxLabelLengthDots(resolution), max(1, $0)) }
+    }
+
+    /// Länge der eingelegten Etiketten in Punkten (siehe ``setPhysicalLabelLength(_:)``).
+    public var physicalLabelLength: Int? { physicalLabelLengthDots }
+
+    /// Dauer einer Kalibrierung: `nil` (Standard) misst sofort; sonst ändert sich die Etikettenlänge
+    /// erst nach dieser Zeit (wie am echten Drucker, der dabei einige Etiketten vorschiebt).
+    public func setCalibrationTime(_ duration: Duration?) {
+        if let duration, duration > .zero {
+            calibrationTime = duration
+        } else {
+            calibrationTime = nil
+        }
+    }
+
+    /// Die nächste Kalibrierung endet mit `fault` (z. B. ``Fault/mediaOut``: die Rolle ist zu Ende,
+    /// bevor eine Lücke gefunden wurde) – die Etikettenlänge bleibt unverändert.
+    public func failNextCalibration(with fault: Fault?) {
+        pendingCalibrationFault = fault
+    }
+
+    /// `true`, solange eine Kalibrierung mit Dauer läuft.
+    public var isCalibrating: Bool { calibrationTask != nil }
 
     /// Begrenzt die Bytes je `read(timeout:)` (simuliert stückweise eintreffende Antworten);
     /// `nil` = unbegrenzt.

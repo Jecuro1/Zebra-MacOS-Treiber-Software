@@ -10,7 +10,7 @@ extension PrintPrefsSetting {
         case .template:
             return tr("Wählt ein gespeichertes Etikettenformat; Breite, Höhe, Lücke und Medientyp werden übernommen. „Benutzerdefiniert“ erlaubt eigene Maße – beim Speichern legt LabelWerk dafür ein eigenes Format an.")
         case .size:
-            return tr("Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“.")
+            return tr("Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“. „Vom Drucker lesen“ misst die Etikettenlänge (Einmessen, ~JC – der Drucker schiebt dafür einige Etiketten vor) und trägt sie als Höhe ein; die Breite kann kein Drucker messen – bitte mit dem Lineal nachmessen.")
         case .tracking:
             return tr("Wie der Drucker den Etikettenanfang erkennt: Endlosmaterial (^MNN), Einzeletiketten mit Lücke (^MNY), Etiketten mit schwarzen Markierungen auf der Rückseite (^MNM), Etiketten mit Seitenkerben (^MNW) oder automatische Erkennung (^MNA).")
         case .rotation:

@@ -233,6 +233,13 @@ enum PrintPrefsSetting: String, CaseIterable, Hashable, Identifiable {
         }
     }
 
+    /// „Vom Drucker lesen“ misst das Etikett ein (`~JC`, `PrinterClient.measureMedia`) statt Werte zu
+    /// lesen: Vorlage und Breite/Höhe. Bewusst nicht in „Werte vom Drucker übernehmen“ (`readAll`) –
+    /// das Einmessen schiebt Etiketten vor.
+    var isMeasurable: Bool {
+        self == .template || self == .size
+    }
+
     /// Wird von „An den Drucker senden“ übertragen (`PrinterClient.applySettings`).
     var isAppliedToPrinter: Bool {
         switch self {
@@ -589,6 +596,10 @@ final class PrintPrefsEditor {
     /// Einstellung, die gerade einzeln vom Drucker gelesen wird.
     private(set) var readingSetting: PrintPrefsSetting?
     private(set) var isReadingAll = false
+    /// „Etikett einmessen“ läuft (Vorlage, Breite und Höhe zeigen den Fortschritt).
+    private(set) var isMeasuringMedia = false
+    /// Rückfrage „Etikett einmessen?“ wird angezeigt (Alert in „Seite einrichten“).
+    var isConfirmingMeasurement = false
     /// Zuletzt an den Drucker übertragene Werte (für den Abgleich-Hinweis, überdauert Neustarts).
     private(set) var sentBaseline: PrintSettings
 
@@ -753,7 +764,7 @@ final class PrintPrefsEditor {
 
     /// „Vom Drucker lesen“ für eine einzelne Einstellung.
     func read(_ setting: PrintPrefsSetting, session: PrinterSession) async {
-        guard setting.isReadable, readingSetting == nil, !isReadingAll else { return }
+        guard setting.isReadable, readingSetting == nil, !isReadingAll, !isMeasuringMedia else { return }
         readingSetting = setting
         defer { readingSetting = nil }
         guard let values = await session.readPrintSettings(into: PrintSettings()) else { return }
@@ -767,9 +778,76 @@ final class PrintPrefsEditor {
         pulse([setting])
     }
 
+    /// „Vom Drucker lesen“ bei Vorlage bzw. Breite/Höhe: fragt erst nach („Etikett einmessen?“), weil der
+    /// Drucker dafür Etiketten vorschiebt.
+    func requestMeasurement(session: PrinterSession) {
+        guard session.canMeasureMedia, !isMeasuringMedia, readingSetting == nil, !isReadingAll else { return }
+        isConfirmingMeasurement = true
+    }
+
+    /// „Etikett einmessen“: misst die Etikettenlänge (`~JC`) und trägt sie als Höhe in den Entwurf ein
+    /// (``applyMeasuredLength(_:session:)``). Die Breite bleibt – sie lässt sich nicht messen.
+    func measureMedia(session: PrinterSession) async {
+        guard !isMeasuringMedia, readingSetting == nil, !isReadingAll else { return }
+        isMeasuringMedia = true
+        defer { isMeasuringMedia = false }
+        let media: DetectedMedia
+        switch await session.measureMedia() {
+        case .success(let value):
+            media = value
+        case .failure(let failure):
+            session.app?.toast(tr("Einmessen fehlgeschlagen"), message: failure.message, style: .warning)
+            return
+        }
+        let before = draft
+        applyMeasuredLength(media, session: session)
+        let changed = PrintPrefsSetting.changes(before, draft)
+        if changed.isEmpty {
+            pulse([.size])
+            session.app?.toast(tr("Etikett eingemessen"),
+                               message: tr("Länge stimmt: %@ mm.", Self.millimetres(draft.heightMM)), style: .info)
+        } else {
+            pulse(changed)
+            session.app?.toast(tr("Etikett eingemessen"),
+                               message: tr("Länge %@ mm gemessen (vorher %@ mm). Mit „OK“ oder „Übernehmen“ speichern.",
+                                           Self.millimetres(draft.heightMM), Self.millimetres(before.heightMM)),
+                               style: .success)
+        }
+    }
+
+    /// Übernimmt eine gemessene Etikettenlänge als Höhe (auf 0,01 mm gerundet, ``LabelSizing``) –
+    /// innerhalb von ± 0,6 mm gilt die bisherige Höhe als bestätigt. Passt ein vorhandenes Format mit
+    /// derselben Breite, wird es als Vorlage gewählt (wie bei der Auswahl von Hand), sonst wird die Höhe
+    /// wie eine Eingabe von Hand gesetzt („Benutzerdefiniert“, beim Speichern ein eigenes Format).
+    /// Für die Formatsuche zählt der Medientyp des Entwurfs, beim Druckerwert der gemessene.
+    func applyMeasuredLength(_ media: DetectedMedia, session: PrinterSession) {
+        let height = LabelSizing.rounded(media.heightMM)
+        guard height > 0, abs(height - draft.heightMM) > LabelSizing.matchToleranceMM + 1e-9 else { return }
+        let tracking = draft.settings.tracking ?? media.tracking ?? session.stock.tracking
+        // Nur Formate mit derselben Breite – sonst verdeckt ein fast gleich breites eigenes Format ein
+        // genau passendes aus dem Katalog.
+        let widthMM = draft.widthMM
+        let sameWidth: ([LabelStock]) -> [LabelStock] = { stocks in
+            stocks.filter { abs($0.widthMM - widthMM) < LabelSizing.sameSizeToleranceMM }
+        }
+        if let app = session.app,
+           let match = LabelSizing.matchingStock(widthMM: widthMM, heightMM: height, tracking: tracking,
+                                                 custom: sameWidth(app.customStocks),
+                                                 catalog: sameWidth(app.catalog.stocks)) {
+            selectTemplate(match)
+        } else {
+            setSize(heightMM: height)
+        }
+    }
+
+    /// „76,2“ – Millimeter mit höchstens zwei Nachkommastellen.
+    private static func millimetres(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
     /// Alle lesbaren Werte vom Drucker übernehmen.
     func readAll(session: PrinterSession) async {
-        guard !isReadingAll, readingSetting == nil else { return }
+        guard !isReadingAll, readingSetting == nil, !isMeasuringMedia else { return }
         isReadingAll = true
         defer { isReadingAll = false }
         guard let values = await session.readPrintSettings(into: PrintSettings()) else { return }

@@ -1805,6 +1805,7 @@
 "Der Drucker behält seine eigene Einstellung. Klicken, um einen Treiberwert festzulegen." = "Der Drucker behält seine eigene Einstellung. Klicken, um einen Treiberwert festzulegen.";
 "Treiberwert verwenden" = "Treiberwert verwenden";
 "Druckerwert verwenden" = "Druckerwert verwenden";
+"Vom Drucker lesen – Etikett einmessen …" = "Vom Drucker lesen – Etikett einmessen …";
 "Vom Drucker lesen" = "Vom Drucker lesen";
 "Standardwert wiederherstellen" = "Standardwert wiederherstellen";
 "Wertquelle für „%@“" = "Wertquelle für „%@“";
@@ -1814,7 +1815,7 @@
 
 /* MARK: Features/Preferences/PrintPrefsHelpSheet.swift */
 "Wählt ein gespeichertes Etikettenformat; Breite, Höhe, Lücke und Medientyp werden übernommen. „Benutzerdefiniert“ erlaubt eigene Maße – beim Speichern legt LabelWerk dafür ein eigenes Format an." = "Wählt ein gespeichertes Etikettenformat; Breite, Höhe, Lücke und Medientyp werden übernommen. „Benutzerdefiniert“ erlaubt eigene Maße – beim Speichern legt LabelWerk dafür ein eigenes Format an.";
-"Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“." = "Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“.";
+"Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“. „Vom Drucker lesen“ misst die Etikettenlänge (Einmessen, ~JC – der Drucker schiebt dafür einige Etiketten vor) und trägt sie als Höhe ein; die Breite kann kein Drucker messen – bitte mit dem Lineal nachmessen." = "Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“. „Vom Drucker lesen“ misst die Etikettenlänge (Einmessen, ~JC – der Drucker schiebt dafür einige Etiketten vor) und trägt sie als Höhe ein; die Breite kann kein Drucker messen – bitte mit dem Lineal nachmessen.";
 "Wie der Drucker den Etikettenanfang erkennt: Endlosmaterial (^MNN), Einzeletiketten mit Lücke (^MNY), Etiketten mit schwarzen Markierungen auf der Rückseite (^MNM), Etiketten mit Seitenkerben (^MNW) oder automatische Erkennung (^MNA)." = "Wie der Drucker den Etikettenanfang erkennt: Endlosmaterial (^MNN), Einzeletiketten mit Lücke (^MNY), Etiketten mit schwarzen Markierungen auf der Rückseite (^MNM), Etiketten mit Seitenkerben (^MNW) oder automatische Erkennung (^MNA).";
 "Dreht das Druckbild im Uhrzeigersinn. 90° und 270° (Querformat) dreht der Treiber selbst, 180° übernimmt der Drucker (^POI bei ZPL, ZB bei EPL)." = "Dreht das Druckbild im Uhrzeigersinn. 90° und 270° (Querformat) dreht der Treiber selbst, 180° übernimmt der Drucker (^POI bei ZPL, ZB bei EPL).";
 "Abstand zwischen der schwarzen Markierung und dem Etikettenanfang (^MNM,n), −80 bis 283 Punkte. Nur bei „Etiketten mit schwarzen Markierungen“ und ZPL." = "Abstand zwischen der schwarzen Markierung und dem Etikettenanfang (^MNM,n), −80 bis 283 Punkte. Nur bei „Etiketten mit schwarzen Markierungen“ und ZPL.";
@@ -1914,10 +1915,15 @@
 "Bitte einen Namen eingeben." = "Bitte einen Namen eingeben.";
 "Dieser Drucker hat bereits einen Etikettentyp mit diesem Namen." = "Dieser Drucker hat bereits einen Etikettentyp mit diesem Namen.";
 "Bitte ein Etikett wählen." = "Bitte ein Etikett wählen.";
+"Etikett einmessen?" = "Etikett einmessen?";
+"Einmessen" = "Einmessen";
+"Der Drucker schiebt dafür einige Etiketten vor und misst die Länge." = "Der Drucker schiebt dafür einige Etiketten vor und misst die Länge.";
 "Etikettentyp bearbeiten" = "Etikettentyp bearbeiten";
 "Neuer Etikettentyp" = "Neuer Etikettentyp";
 "Format und Einstellungen für einen eigenen macOS-Drucker von %@" = "Format und Einstellungen für einen eigenen macOS-Drucker von %@";
 "z. B. Brillenetikett" = "z. B. Brillenetikett";
+"Etikett einmessen …" = "Etikett einmessen …";
+"Misst die Länge des eingelegten Etiketts (der Drucker schiebt dafür einige Etiketten vor). Die Breite bleibt – sie lässt sich nur mit dem Lineal messen." = "Misst die Länge des eingelegten Etiketts (der Drucker schiebt dafür einige Etiketten vor). Die Breite bleibt – sie lässt sich nur mit dem Lineal messen.";
 "Alle wie Drucker" = "Alle wie Drucker";
 "Versatz oben" = "Versatz oben";
 "Versatz links" = "Versatz links";
@@ -1928,9 +1934,10 @@
 "Im Druckdialog" = "Im Druckdialog";
 "Alle übrigen Einstellungen (Rasterung, Befehle, …) folgen dem Drucker." = "Alle übrigen Einstellungen (Rasterung, Befehle, …) folgen dem Drucker.";
 "Beim Sichern richtet LabelWerk den macOS-Drucker automatisch ein bzw. aktualisiert ihn." = "Beim Sichern richtet LabelWerk den macOS-Drucker automatisch ein bzw. aktualisiert ihn.";
-"Mit verbundenem Drucker lässt sich die eingelegte Etikettengröße übernehmen." = "Mit verbundenem Drucker lässt sich die eingelegte Etikettengröße übernehmen.";
-"Keine Etikettengröße gemeldet" = "Keine Etikettengröße gemeldet";
-"Der Drucker hat keine Etikettengröße gemeldet – bitte von Hand eingeben." = "Der Drucker hat keine Etikettengröße gemeldet – bitte von Hand eingeben.";
+"Mit verbundenem ZPL-Drucker lässt sich die Länge des eingelegten Etiketts einmessen." = "Mit verbundenem ZPL-Drucker lässt sich die Länge des eingelegten Etiketts einmessen.";
+"Einmessen fehlgeschlagen" = "Einmessen fehlgeschlagen";
+"Etikett eingemessen" = "Etikett eingemessen";
+"Länge %@ mm gemessen – die Breite stammt aus dem bisherigen Format." = "Länge %@ mm gemessen – die Breite stammt aus dem bisherigen Format.";
 
 /* MARK: Features/Preferences/PrintPrefsModel.swift */
 "Seite einrichten" = "Seite einrichten";
@@ -1982,6 +1989,8 @@
 "%d mm/s" = "%d mm/s";
 "Wert nicht verfügbar" = "Wert nicht verfügbar";
 "Der Drucker meldet „%@“ nicht." = "Der Drucker meldet „%@“ nicht.";
+"Länge stimmt: %@ mm." = "Länge stimmt: %@ mm.";
+"Länge %@ mm gemessen (vorher %@ mm). Mit „OK“ oder „Übernehmen“ speichern." = "Länge %@ mm gemessen (vorher %@ mm). Mit „OK“ oder „Übernehmen“ speichern.";
 "Keine verwertbaren Werte" = "Keine verwertbaren Werte";
 "Die Antwort des Druckers enthielt keine bekannten Einstellungen." = "Die Antwort des Druckers enthielt keine bekannten Einstellungen.";
 "Einstellungen sind aktuell" = "Einstellungen sind aktuell";
@@ -2163,6 +2172,19 @@
 /* MARK: Features/Preferences/PrinterSession+Preferences.swift */
 "Werte können nicht gelesen werden" = "Werte können nicht gelesen werden";
 "Druckeinstellungen werden gelesen …" = "Druckeinstellungen werden gelesen …";
+"Etiketten lassen sich nur mit ZPL einmessen." = "Etiketten lassen sich nur mit ZPL einmessen.";
+"Keine Verbindung zum Drucker. Bitte Verbindung prüfen und erneut versuchen." = "Keine Verbindung zum Drucker. Bitte Verbindung prüfen und erneut versuchen.";
+"Etikett wird eingemessen …" = "Etikett wird eingemessen …";
+"Der Drucker hat eine unplausible Länge gemessen (%@ mm) – bitte mit dem Lineal messen und von Hand eingeben." = "Der Drucker hat eine unplausible Länge gemessen (%@ mm) – bitte mit dem Lineal messen und von Hand eingeben.";
+"Papier leer – der Drucker hat keine Etiketten gefunden. Etiketten einlegen, Druckkopf schließen und erneut einmessen." = "Papier leer – der Drucker hat keine Etiketten gefunden. Etiketten einlegen, Druckkopf schließen und erneut einmessen.";
+"Druckkopf offen – bitte schließen und erneut einmessen." = "Druckkopf offen – bitte schließen und erneut einmessen.";
+"Keine Antwort vom Drucker – Verbindung prüfen und erneut versuchen." = "Keine Antwort vom Drucker – Verbindung prüfen und erneut versuchen.";
+"Keine Antwort – der Drucker ist nach dem Einmessen nicht rechtzeitig wieder bereit geworden." = "Keine Antwort – der Drucker ist nach dem Einmessen nicht rechtzeitig wieder bereit geworden.";
+"Der Drucker ist pausiert – bitte fortsetzen und erneut einmessen." = "Der Drucker ist pausiert – bitte fortsetzen und erneut einmessen.";
+"Der Drucker druckt gerade – nach dem Auftrag erneut einmessen." = "Der Drucker druckt gerade – nach dem Auftrag erneut einmessen.";
+"Farbband leer – bitte ein neues Farbband einlegen und erneut einmessen." = "Farbband leer – bitte ein neues Farbband einlegen und erneut einmessen.";
+"Der Drucker ist auf Endlosmaterial eingestellt – es gibt keine Etikettenlänge zu messen." = "Der Drucker ist auf Endlosmaterial eingestellt – es gibt keine Etikettenlänge zu messen.";
+"Der Drucker hat keine Etikettenlänge gemeldet – bitte mit dem Lineal messen und von Hand eingeben." = "Der Drucker hat keine Etikettenlänge gemeldet – bitte mit dem Lineal messen und von Hand eingeben.";
 "Echtzeituhr wird synchronisiert …" = "Echtzeituhr wird synchronisiert …";
 "Echtzeituhr synchronisiert" = "Echtzeituhr synchronisiert";
 "Testseite – Druckeinstellungen" = "Testseite – Druckeinstellungen";
@@ -2405,7 +2427,6 @@
 "Abweichung" = "Abweichung";
 "Keine Rückmeldung (VOID?)" = "Keine Rückmeldung (VOID?)";
 "Verworfen" = "Verworfen";
-"Keine Verbindung zum Drucker. Bitte Verbindung prüfen und erneut versuchen." = "Keine Verbindung zum Drucker. Bitte Verbindung prüfen und erneut versuchen.";
 "Keine Antwort innerhalb von 6 Sekunden. Ist ein RFID-Kodierer eingebaut und aktiviert, und arbeitet der Drucker im ZPL-Modus?" = "Keine Antwort innerhalb von 6 Sekunden. Ist ein RFID-Kodierer eingebaut und aktiviert, und arbeitet der Drucker im ZPL-Modus?";
 "Kein Tag erkannt. Liegt ein RFID-Etikett über der Antenne? Programmierposition und Sendeleistung prüfen oder kalibrieren." = "Kein Tag erkannt. Liegt ein RFID-Etikett über der Antenne? Programmierposition und Sendeleistung prüfen oder kalibrieren.";
 "Unerwartete Antwort des Druckers – Details siehe Rohantwort." = "Unerwartete Antwort des Druckers – Details siehe Rohantwort.";
@@ -2790,21 +2811,19 @@
 "Eigenes Format" = "Eigenes Format";
 "%@ (Kopie)" = "%@ (Kopie)";
 "Format gelöscht" = "Format gelöscht";
-"Keine Maße vom Drucker" = "Keine Maße vom Drucker";
-"Der Drucker hat Druckbreite oder Etikettenlänge nicht gemeldet. Kalibriere ihn und versuche es erneut." = "Der Drucker hat Druckbreite oder Etikettenlänge nicht gemeldet. Kalibriere ihn und versuche es erneut.";
 "Vom Drucker %@ × %@ mm" = "Vom Drucker %@ × %@ mm";
 "Eingelegtes Etikett" = "Eingelegtes Etikett";
 "Marke %@ mm" = "Marke %@ mm";
 "Lücke %@ mm" = "Lücke %@ mm";
 "Etikettenlänge und Sensor neu einmessen (~JC)" = "Etikettenlänge und Sensor neu einmessen (~JC)";
-"Format aus gemeldeter Druckbreite und gemessener Etikettenlänge anlegen" = "Format aus gemeldeter Druckbreite und gemessener Etikettenlänge anlegen";
 "Diese Verbindung kann keine Messwerte lesen (nur Senden)." = "Diese Verbindung kann keine Messwerte lesen (nur Senden).";
+"Misst die Länge des eingelegten Etiketts (der Drucker schiebt einige Etiketten vor) und legt daraus ein Format an – mit der Breite des eingelegten Formats." = "Misst die Länge des eingelegten Etiketts (der Drucker schiebt einige Etiketten vor) und legt daraus ein Format an – mit der Breite des eingelegten Formats.";
 "Neues Format …" = "Neues Format …";
 "Breiter als die Druckbreite des %@ (%@ mm) – Ränder bleiben unbedruckt." = "Breiter als die Druckbreite des %@ (%@ mm) – Ränder bleiben unbedruckt.";
 "Länger als die maximale Etikettenlänge des %@ (%@ mm)." = "Länger als die maximale Etikettenlänge des %@ (%@ mm).";
 "Passt auf den %@ (Druckbreite %@ mm)." = "Passt auf den %@ (Druckbreite %@ mm).";
-"Drucker misst %@ mm Länge – stimmt mit dem Format überein." = "Drucker misst %@ mm Länge – stimmt mit dem Format überein.";
-"Drucker misst %@ mm Länge (Format: %@ mm) – bitte kalibrieren oder Format prüfen." = "Drucker misst %@ mm Länge (Format: %@ mm) – bitte kalibrieren oder Format prüfen.";
+"Drucker meldet %@ mm Länge – wie das Format. Ob das Etikett so lang ist, zeigt „Etikett einmessen …“." = "Drucker meldet %@ mm Länge – wie das Format. Ob das Etikett so lang ist, zeigt „Etikett einmessen …“.";
+"Drucker meldet %@ mm Länge (Format: %@ mm) – Format prüfen oder Etikett einmessen." = "Drucker meldet %@ mm Länge (Format: %@ mm) – Format prüfen oder Etikett einmessen.";
 "Druckeinstellung „%@“ passt nicht zu diesem Format („%@“)." = "Druckeinstellung „%@“ passt nicht zu diesem Format („%@“).";
 "Angleichen" = "Angleichen";
 

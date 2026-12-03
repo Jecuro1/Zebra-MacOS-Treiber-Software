@@ -434,6 +434,7 @@ struct LabelTypeEditorSheet: View {
     @State private var draft: LabelTypeEditorDraft
     @State private var detected: DetectedMedia?
     @State private var isReadingMedia = false
+    @State private var confirmMeasurement = false
     @FocusState private var nameFocused: Bool
 
     init(draft: LabelTypeEditorDraft, session: PrinterSession, length: PrintPrefsLength) {
@@ -547,6 +548,12 @@ struct LabelTypeEditorSheet: View {
         .onAppear {
             if draft.isNew { nameFocused = true }
         }
+        .alert(tr("Etikett einmessen?"), isPresented: $confirmMeasurement) {
+            Button(tr("Einmessen")) { measureLabel() }
+            Button(tr("Abbrechen"), role: .cancel) {}
+        } message: {
+            Text(tr("Der Drucker schiebt dafür einige Etiketten vor und misst die Länge."))
+        }
     }
 
     private var header: some View {
@@ -588,6 +595,8 @@ struct LabelTypeEditorSheet: View {
                                   detected: detected, detectedMatch: detectedMatch, limits: limits,
                                   isReadingMedia: isReadingMedia, note: mediaNote,
                                   onReadFromPrinter: readFromPrinterAction,
+                                  readButtonTitle: tr("Etikett einmessen …"),
+                                  readButtonHelp: tr("Misst die Länge des eingelegten Etiketts (der Drucker schiebt dafür einige Etiketten vor). Die Breite bleibt – sie lässt sich nur mit dem Lineal messen."),
                                   reduceMotion: reduceMotion)
             }
 
@@ -853,39 +862,48 @@ struct LabelTypeEditorSheet: View {
         withAnimation(reduceMotion ? nil : Motion.snappy) { draft.stockChoice = choice }
     }
 
-    /// „Vom Drucker übernehmen“ (`nil` = Schaltfläche ausblenden).
+    /// „Etikett einmessen …“ (`nil` = Schaltfläche ausblenden). Die eingestellte Größe zu lesen
+    /// (`readMediaSize`) hilft hier nicht: Der Treiber sendet `^PW`/`^LL` mit jedem Auftrag, der Drucker
+    /// meldet also nur das zuletzt gedruckte Format – erst das Einmessen (`~JC`) misst das eingelegte
+    /// Etikett.
     private var readFromPrinterAction: (() -> Void)? {
         guard canReadMedia else { return nil }
-        return { readFromPrinter() }
+        return { confirmMeasurement = true }
     }
 
-    /// „Vom Drucker übernehmen“ nur bei verbundenen ZPL-Druckern mit Rückkanal.
+    /// Einmessen nur bei verbundenen ZPL-Druckern mit Rückkanal.
     private var canReadMedia: Bool {
-        session.supportsStatus && session.saved.language == .zpl && !session.isVirtual
-            && session.connectionState == .connected
+        session.canMeasureMedia && !session.isVirtual && session.connectionState == .connected
     }
 
     private var mediaNote: String? {
         guard detected == nil, !canReadMedia, !session.isVirtual else { return nil }
-        return tr("Mit verbundenem Drucker lässt sich die eingelegte Etikettengröße übernehmen.")
+        return tr("Mit verbundenem ZPL-Drucker lässt sich die Länge des eingelegten Etiketts einmessen.")
     }
 
-    private func readFromPrinter() {
+    /// Misst die Etikettenlänge (`~JC`) und wählt das passende Format bzw. „Vom Drucker“ – mit der
+    /// Breite des bisher gewählten Formats, denn die Breite lässt sich nicht messen.
+    private func measureLabel() {
         guard !isReadingMedia else { return }
         isReadingMedia = true
+        let keepWidthMM = (selectedStock ?? session.stock).widthMM
         Task {
-            let media = await PrinterInstallService.readMediaSize(of: session)
+            let result = await session.measureMedia()
             isReadingMedia = false
-            guard let media else {
-                model.toast(tr("Keine Etikettengröße gemeldet"),
-                            message: tr("Der Drucker hat keine Etikettengröße gemeldet – bitte von Hand eingeben."),
-                            style: .warning)
-                return
-            }
-            let match = LabelStockLibrary.matchingStock(for: media, model: model)
-            withAnimation(reduceMotion ? nil : Motion.snappy) {
-                detected = media
-                draft.stockChoice = match.map { LabelStockChoice.stock($0.id) } ?? .printer
+            switch result {
+            case .failure(let failure):
+                model.toast(tr("Einmessen fehlgeschlagen"), message: failure.message, style: .warning)
+            case .success(var media):
+                media.widthDots = media.resolution.dots(fromMM: keepWidthMM)
+                let match = LabelStockLibrary.matchingStock(for: media, model: model)
+                withAnimation(reduceMotion ? nil : Motion.snappy) {
+                    detected = media
+                    draft.stockChoice = match.map { LabelStockChoice.stock($0.id) } ?? .printer
+                }
+                model.toast(tr("Etikett eingemessen"),
+                            message: tr("Länge %@ mm gemessen – die Breite stammt aus dem bisherigen Format.",
+                                        media.heightMM.formatted(.number.precision(.fractionLength(0...2)))),
+                            style: .success)
             }
         }
     }

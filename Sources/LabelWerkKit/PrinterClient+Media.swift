@@ -9,6 +9,11 @@ import LabelWerkTransport
 /// Breite = eingestellte Druckbreite (`ezpl.print_width`, z. B. 832 Punkte = 104 mm beim ZD421 mit
 /// 203 dpi), Länge = eingestellte bzw. beim Kalibrieren gemessene Etikettenlänge (`zpl.label_length`,
 /// sonst Feld `dddd` von `~HS`).
+///
+/// Achtung: Der Treiber sendet `^PW`/`^LL` mit jedem Auftrag. ``PrinterClient/readMediaSize()`` meldet
+/// danach nur die zuletzt eingestellte Größe, nicht die des eingelegten Etiketts. Die Länge des
+/// eingelegten Etiketts liefert nur ``PrinterClient/measureMedia(timing:)`` (Einmessen, `~JC`); die
+/// Breite lässt sich mit keinem Sensor messen.
 public struct DetectedMedia: Codable, Hashable, Sendable {
     /// Woher die Etikettenlänge stammt.
     public enum LengthSource: String, Codable, Hashable, Sendable {
@@ -16,6 +21,10 @@ public struct DetectedMedia: Codable, Hashable, Sendable {
         case sgd
         /// Statusantwort `~HS` (Etikettenlänge in Punkten).
         case hostStatus
+        /// Gerade gemessen (Medienkalibrierung `~JC`, ``PrinterClient/measureMedia(timing:)``) – nur
+        /// diese Länge gibt das eingelegte Etikett wieder; `sgd` und `hostStatus` melden die zuletzt
+        /// eingestellte Länge (der Treiber sendet `^LL` mit jedem Auftrag).
+        case measured
     }
 
     /// Druckbreite in Punkten.

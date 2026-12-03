@@ -888,7 +888,10 @@ verwenden“** (der Treiber sendet den Wert mit jedem Auftrag) und **„Druckerw
 Treiber sendet nichts, der Drucker behält seine eigene Einstellung; angezeigt als „Druckerwert“,
 nach dem Lesen mit dem Wert des Druckers). Zusätzlich gibt es **„Vom Drucker lesen“** für Werte,
 die der Drucker meldet, und bei reinen Treiberwerten (Drehung, Spiegeln, Rasterung …)
-**„Standardwert wiederherstellen“**. Im macOS-Druckdialog entspricht „Druckerwert verwenden“ der
+**„Standardwert wiederherstellen“**. Bei Vorlage, Breite und Höhe misst „Vom Drucker lesen“ das
+eingelegte Etikett ein (`~JC`, nach Rückfrage – der Drucker schiebt dabei einige Etiketten vor) und
+trägt die gemessene Länge als Höhe ein; die Breite kann kein Drucker messen.
+„Werte vom Drucker übernehmen“ (Wartung) misst nicht ein. Im macOS-Druckdialog entspricht „Druckerwert verwenden“ der
 Wahl **„Druckereinstellung“**, in CUPS dem Wert `Default` bzw. einer weggelassenen Option.
 
 **Druckvorschau.** Ein Drucker mit zwei Etiketten „123“ zeigt sofort, was die Einstellungen
@@ -910,7 +913,7 @@ dieser Stelle nicht vorhanden.
 | Windows (ZDesigner) | LabelWerk-App | macOS-Druckdialog | CUPS-Option |
 |---|---|---|---|
 | Vorlage › Vorlagen: „Benutzerdefiniert“ und gespeicherte Vorlagen | Seite einrichten › Vorlage › Vorlagen: „Benutzerdefiniert“, „Eigene Formate“ und die Etikettenformate, die auf den Drucker passen | „Papierformat“ (oben im Druckdialog): alle passenden Etikettenformate | `media` bzw. `PageSize` (z. B. `w288h432`) |
-| Breite / Höhe (mm) | Vorlage › Breite, Höhe – eine Eingabe stellt die Vorlage auf „Benutzerdefiniert“ | „Papierformat“ › „Eigene Papierformate verwalten …“ | `media=Custom.100x150mm` |
+| Breite / Höhe (mm) | Vorlage › Breite, Höhe – eine Eingabe stellt die Vorlage auf „Benutzerdefiniert“; Stift-Menü › „Vom Drucker lesen“ misst die Höhe ein | „Papierformat“ › „Eigene Papierformate verwalten …“ | `media=Custom.100x150mm` |
 | Medientyp: Endlosmaterial, Einzeletiketten, Etiketten mit schwarzen Markierungen, Etiketten mit Seitenkerben | Medientyp (gleiche Werte, dazu „Automatisch erkennen“) | Seite einrichten › Medientyp | `lwMediaTracking`: `Continuous`, `Gap`, `BlackMark`, `Notch`, `Auto` (`^MN`) |
 | Drehung: 0° - Hochformat, 90° - Querformat, 180° - Hochformat, 270° - Querformat | Drehung | Seite einrichten › Drehung | `lwRotation`: `0`, `90`, `180`, `270` |
 | Markierung Versatz (mm, nur bei schwarzen Markierungen) | Markierung Versatz – nur bei „Etiketten mit schwarzen Markierungen“ aktiv | Seite einrichten › Markierung Versatz (−10 … 35 mm) | `lwMarkOffset`: −80 … 283 Punkte (`^MNM,n`, nur ZPL) |
@@ -1107,6 +1110,21 @@ Vorschau; `lwctl render etikett.zpl -o vorschau.png` wandelt ZPL in ein PNG um, 
 * Feinjustage über `lwLabelTop`/`lwLabelLeft` (Druckpunkte) bzw. in der App unter
   **Druckeinstellungen › Druckoptionen › Versatz** (Oben/Links); die Abreißkante unter
   **Bedienermodus › Versatz** (`lwTearOff`).
+
+### Etikett wird unten abgeschnitten / Rest bleibt leer
+
+Der Druck endet mitten im Etikett (z. B. die Klarschrift unter dem Barcode nur halb), der Rest des
+Etiketts bleibt leer: Die eingestellte Höhe ist kürzer als das eingelegte Etikett. LabelWerk sendet
+Breite und Länge (`^PW`/`^LL`) mit jedem Auftrag – der Drucker übernimmt also die eingestellte
+Größe, auch wenn sie nicht zum Etikett passt, und meldet sie danach auch selbst so zurück.
+
+* **Größe prüfen:** App › Druckeinstellungen › **Seite einrichten** › Vorlage, Breite, Höhe.
+* **Einmessen:** im Stift-Menü neben Breite bzw. Höhe **„Vom Drucker lesen – Etikett einmessen …“**
+  (nur ZPL-Drucker mit Netzwerk-, USB- oder Bluetooth-Verbindung). Der Drucker schiebt einige
+  Etiketten vor, misst die Länge und LabelWerk trägt sie als Höhe ein; mit **„OK“** bzw.
+  **„Übernehmen“** speichern – erst dann gilt sie für die macOS-Warteschlange.
+* **Breite** mit dem Lineal messen und von Hand eintragen – sie lässt sich nicht messen (die
+  Druckbreite des Druckers ist nur eine Einstellung).
 
 ### Druck zu blass, zu dunkel oder Barcodes unlesbar
 

@@ -24,11 +24,16 @@ struct LabelStockChooser: View {
     var note: String?
     /// „Vom Drucker übernehmen“ (`nil` = Schaltfläche ausblenden, z. B. ohne Verbindung).
     var onReadFromPrinter: (() -> Void)?
+    /// Beschriftung und Hilfe der Schaltfläche (`nil` = „Vom Drucker übernehmen“, eingestellte Größe
+    /// lesen), z. B. „Etikett einmessen …“ in den Etikettentypen.
+    var readButtonTitle: String?
+    var readButtonHelp: String?
     let reduceMotion: Bool
 
     init(choice: Binding<LabelStockChoice>, entry: Binding<LabelSizeEntry>, stocks: [LabelStock],
          detected: DetectedMedia? = nil, detectedMatch: LabelStock? = nil, limits: LabelSizing.Limits,
          isReadingMedia: Bool = false, note: String? = nil, onReadFromPrinter: (() -> Void)? = nil,
+         readButtonTitle: String? = nil, readButtonHelp: String? = nil,
          reduceMotion: Bool) {
         _choice = choice
         _entry = entry
@@ -39,6 +44,8 @@ struct LabelStockChooser: View {
         self.isReadingMedia = isReadingMedia
         self.note = note
         self.onReadFromPrinter = onReadFromPrinter
+        self.readButtonTitle = readButtonTitle
+        self.readButtonHelp = readButtonHelp
         self.reduceMotion = reduceMotion
     }
 
@@ -86,13 +93,13 @@ struct LabelStockChooser: View {
                         } else {
                             Image(systemName: "arrow.down.doc")
                         }
-                        Text(tr("Vom Drucker übernehmen"))
+                        Text(readButtonTitle ?? tr("Vom Drucker übernehmen"))
                     }
                 }
                 .buttonStyle(.labelWerkSecondary)
                 .controlSize(.small)
                 .disabled(isReadingMedia)
-                .help(tr("Liest die im Drucker eingestellte Etikettengröße erneut und übernimmt sie."))
+                .help(readButtonHelp ?? tr("Liest die im Drucker eingestellte Etikettengröße erneut und übernimmt sie."))
             }
             if let note {
                 Text(note)

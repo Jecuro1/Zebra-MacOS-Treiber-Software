@@ -1808,6 +1808,7 @@
 "Der Drucker behält seine eigene Einstellung. Klicken, um einen Treiberwert festzulegen." = "The printer keeps its own setting. Click to set a driver value.";
 "Treiberwert verwenden" = "Use driver setting";
 "Druckerwert verwenden" = "Use printer setting";
+"Vom Drucker lesen – Etikett einmessen …" = "Read from Printer – Measure Label …";
 "Vom Drucker lesen" = "Read from Printer";
 "Standardwert wiederherstellen" = "Restore default value";
 "Wertquelle für „%@“" = "Value source for “%@”";
@@ -1817,7 +1818,7 @@
 
 /* MARK: Features/Preferences/PrintPrefsHelpSheet.swift */
 "Wählt ein gespeichertes Etikettenformat; Breite, Höhe, Lücke und Medientyp werden übernommen. „Benutzerdefiniert“ erlaubt eigene Maße – beim Speichern legt LabelWerk dafür ein eigenes Format an." = "Selects a saved label stock; width, height, gap and media type are applied. “Custom” allows your own dimensions – when saving, LabelWerk creates a custom stock for them.";
-"Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“." = "Width and height of a label in the selected unit. Labels wider than the model’s print width are cropped on the right. Changing them switches the stock to “Custom”.";
+"Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“. „Vom Drucker lesen“ misst die Etikettenlänge (Einmessen, ~JC – der Drucker schiebt dafür einige Etiketten vor) und trägt sie als Höhe ein; die Breite kann kein Drucker messen – bitte mit dem Lineal nachmessen." = "Width and height of a label in the selected unit. Labels wider than the model's print width are cut off on the right. A change switches the template to “Custom”. “Read from Printer” measures the label length (calibration, ~JC – the printer feeds a few labels for this) and enters it as the height; no printer can measure the width – please measure it with a ruler.";
 "Wie der Drucker den Etikettenanfang erkennt: Endlosmaterial (^MNN), Einzeletiketten mit Lücke (^MNY), Etiketten mit schwarzen Markierungen auf der Rückseite (^MNM), Etiketten mit Seitenkerben (^MNW) oder automatische Erkennung (^MNA)." = "How the printer detects the start of a label: continuous media (^MNN), labels with gaps (^MNY), labels with black marks on the back (^MNM), labels with notches (^MNW) or auto-detect (^MNA).";
 "Dreht das Druckbild im Uhrzeigersinn. 90° und 270° (Querformat) dreht der Treiber selbst, 180° übernimmt der Drucker (^POI bei ZPL, ZB bei EPL)." = "Rotates the print image clockwise. The driver rotates 90° and 270° (landscape) itself; 180° is done by the printer (^POI for ZPL, ZB for EPL).";
 "Abstand zwischen der schwarzen Markierung und dem Etikettenanfang (^MNM,n), −80 bis 283 Punkte. Nur bei „Etiketten mit schwarzen Markierungen“ und ZPL." = "Distance between the black mark and the start of the label (^MNM,n), −80 to 283 dots. Only for “Labels with black marks” and ZPL.";
@@ -1917,10 +1918,15 @@
 "Bitte einen Namen eingeben." = "Please enter a name.";
 "Dieser Drucker hat bereits einen Etikettentyp mit diesem Namen." = "This printer already has a label type with this name.";
 "Bitte ein Etikett wählen." = "Please choose a label.";
+"Etikett einmessen?" = "Measure label?";
+"Einmessen" = "Measure";
+"Der Drucker schiebt dafür einige Etiketten vor und misst die Länge." = "The printer feeds a few labels and measures the length.";
 "Etikettentyp bearbeiten" = "Edit Label Type";
 "Neuer Etikettentyp" = "New Label Type";
 "Format und Einstellungen für einen eigenen macOS-Drucker von %@" = "Format and settings for a separate macOS printer of %@";
 "z. B. Brillenetikett" = "e.g. Eyewear Label";
+"Etikett einmessen …" = "Measure Label …";
+"Misst die Länge des eingelegten Etiketts (der Drucker schiebt dafür einige Etiketten vor). Die Breite bleibt – sie lässt sich nur mit dem Lineal messen." = "Measures the length of the loaded label (the printer feeds a few labels for this). The width stays – it can only be measured with a ruler.";
 "Alle wie Drucker" = "All same as printer";
 "Versatz oben" = "Top offset";
 "Versatz links" = "Left offset";
@@ -1931,9 +1937,10 @@
 "Im Druckdialog" = "In the Print Dialog";
 "Alle übrigen Einstellungen (Rasterung, Befehle, …) folgen dem Drucker." = "All other settings (dithering, commands, …) follow the printer.";
 "Beim Sichern richtet LabelWerk den macOS-Drucker automatisch ein bzw. aktualisiert ihn." = "When you save, LabelWerk automatically sets up or updates the macOS printer.";
-"Mit verbundenem Drucker lässt sich die eingelegte Etikettengröße übernehmen." = "With the printer connected, you can use the size of the loaded labels.";
-"Keine Etikettengröße gemeldet" = "No label size reported";
-"Der Drucker hat keine Etikettengröße gemeldet – bitte von Hand eingeben." = "The printer did not report a label size – please enter it manually.";
+"Mit verbundenem ZPL-Drucker lässt sich die Länge des eingelegten Etiketts einmessen." = "With a connected ZPL printer, the length of the loaded label can be measured.";
+"Einmessen fehlgeschlagen" = "Measuring failed";
+"Etikett eingemessen" = "Label measured";
+"Länge %@ mm gemessen – die Breite stammt aus dem bisherigen Format." = "Measured length %@ mm – the width comes from the previous format.";
 
 /* MARK: Features/Preferences/PrintPrefsModel.swift */
 "Seite einrichten" = "Page Setup";
@@ -1985,6 +1992,8 @@
 "%d mm/s" = "%d mm/s";
 "Wert nicht verfügbar" = "Value not available";
 "Der Drucker meldet „%@“ nicht." = "The printer does not report “%@”.";
+"Länge stimmt: %@ mm." = "Length is correct: %@ mm.";
+"Länge %@ mm gemessen (vorher %@ mm). Mit „OK“ oder „Übernehmen“ speichern." = "Measured length %@ mm (previously %@ mm). Save with “OK” or “Apply”.";
 "Keine verwertbaren Werte" = "No usable values";
 "Die Antwort des Druckers enthielt keine bekannten Einstellungen." = "The printer’s response contained no known settings.";
 "Einstellungen sind aktuell" = "Settings are up to date";
@@ -2166,6 +2175,19 @@
 /* MARK: Features/Preferences/PrinterSession+Preferences.swift */
 "Werte können nicht gelesen werden" = "Values cannot be read";
 "Druckeinstellungen werden gelesen …" = "Reading printing preferences …";
+"Etiketten lassen sich nur mit ZPL einmessen." = "Labels can only be measured with ZPL.";
+"Keine Verbindung zum Drucker. Bitte Verbindung prüfen und erneut versuchen." = "No connection to the printer. Please check the connection and try again.";
+"Etikett wird eingemessen …" = "Measuring label …";
+"Der Drucker hat eine unplausible Länge gemessen (%@ mm) – bitte mit dem Lineal messen und von Hand eingeben." = "The printer measured an implausible length (%@ mm) – please measure with a ruler and enter it manually.";
+"Papier leer – der Drucker hat keine Etiketten gefunden. Etiketten einlegen, Druckkopf schließen und erneut einmessen." = "Paper out – the printer found no labels. Load labels, close the print head and measure again.";
+"Druckkopf offen – bitte schließen und erneut einmessen." = "Print head open – please close it and measure again.";
+"Keine Antwort vom Drucker – Verbindung prüfen und erneut versuchen." = "No response from the printer – check the connection and try again.";
+"Keine Antwort – der Drucker ist nach dem Einmessen nicht rechtzeitig wieder bereit geworden." = "No response – the printer did not become ready again in time after measuring.";
+"Der Drucker ist pausiert – bitte fortsetzen und erneut einmessen." = "The printer is paused – please resume and measure again.";
+"Der Drucker druckt gerade – nach dem Auftrag erneut einmessen." = "The printer is printing – measure again after the job.";
+"Farbband leer – bitte ein neues Farbband einlegen und erneut einmessen." = "Ribbon out – please load a new ribbon and measure again.";
+"Der Drucker ist auf Endlosmaterial eingestellt – es gibt keine Etikettenlänge zu messen." = "The printer is set to continuous media – there is no label length to measure.";
+"Der Drucker hat keine Etikettenlänge gemeldet – bitte mit dem Lineal messen und von Hand eingeben." = "The printer did not report a label length – please measure with a ruler and enter it manually.";
 "Echtzeituhr wird synchronisiert …" = "Synchronizing real-time clock …";
 "Echtzeituhr synchronisiert" = "Real-time clock synchronized";
 "Testseite – Druckeinstellungen" = "Test page – printing preferences";
@@ -2408,7 +2430,6 @@
 "Abweichung" = "Mismatch";
 "Keine Rückmeldung (VOID?)" = "No response (VOID?)";
 "Verworfen" = "Discarded";
-"Keine Verbindung zum Drucker. Bitte Verbindung prüfen und erneut versuchen." = "No connection to the printer. Please check the connection and try again.";
 "Keine Antwort innerhalb von 6 Sekunden. Ist ein RFID-Kodierer eingebaut und aktiviert, und arbeitet der Drucker im ZPL-Modus?" = "No response within 6 seconds. Is an RFID encoder installed and enabled, and is the printer working in ZPL mode?";
 "Kein Tag erkannt. Liegt ein RFID-Etikett über der Antenne? Programmierposition und Sendeleistung prüfen oder kalibrieren." = "No tag detected. Is there an RFID label above the antenna? Check or calibrate the programming position and transmit power.";
 "Unerwartete Antwort des Druckers – Details siehe Rohantwort." = "Unexpected printer response – see the raw response for details.";
@@ -2793,21 +2814,19 @@
 "Eigenes Format" = "Custom format";
 "%@ (Kopie)" = "%@ (Copy)";
 "Format gelöscht" = "Format deleted";
-"Keine Maße vom Drucker" = "No dimensions from printer";
-"Der Drucker hat Druckbreite oder Etikettenlänge nicht gemeldet. Kalibriere ihn und versuche es erneut." = "The printer did not report the print width or label length. Calibrate it and try again.";
 "Vom Drucker %@ × %@ mm" = "From printer %@ × %@ mm";
 "Eingelegtes Etikett" = "Loaded Label";
 "Marke %@ mm" = "Mark %@ mm";
 "Lücke %@ mm" = "Gap %@ mm";
 "Etikettenlänge und Sensor neu einmessen (~JC)" = "Re-measure label length and sensor (~JC)";
-"Format aus gemeldeter Druckbreite und gemessener Etikettenlänge anlegen" = "Create a format from the reported print width and measured label length";
 "Diese Verbindung kann keine Messwerte lesen (nur Senden)." = "This connection cannot read measurements (send only).";
+"Misst die Länge des eingelegten Etiketts (der Drucker schiebt einige Etiketten vor) und legt daraus ein Format an – mit der Breite des eingelegten Formats." = "Measures the length of the loaded label (the printer feeds a few labels) and creates a format from it – with the width of the loaded format.";
 "Neues Format …" = "New Format…";
 "Breiter als die Druckbreite des %@ (%@ mm) – Ränder bleiben unbedruckt." = "Wider than the print width of the %@ (%@ mm) – margins stay unprinted.";
 "Länger als die maximale Etikettenlänge des %@ (%@ mm)." = "Longer than the maximum label length of the %@ (%@ mm).";
 "Passt auf den %@ (Druckbreite %@ mm)." = "Fits the %@ (print width %@ mm).";
-"Drucker misst %@ mm Länge – stimmt mit dem Format überein." = "Printer measures %@ mm length – matches the format.";
-"Drucker misst %@ mm Länge (Format: %@ mm) – bitte kalibrieren oder Format prüfen." = "Printer measures %@ mm length (format: %@ mm) – please calibrate or check the format.";
+"Drucker meldet %@ mm Länge – wie das Format. Ob das Etikett so lang ist, zeigt „Etikett einmessen …“." = "Printer reports %@ mm length – same as the format. “Measure Label …” shows whether the label is really that long.";
+"Drucker meldet %@ mm Länge (Format: %@ mm) – Format prüfen oder Etikett einmessen." = "Printer reports %@ mm length (format: %@ mm) – check the format or measure the label.";
 "Druckeinstellung „%@“ passt nicht zu diesem Format („%@“)." = "Print setting “%@” does not match this format (“%@”).";
 "Angleichen" = "Match";
 
@@ -3483,6 +3502,15 @@
 "Prüfen, ob der Drucker eingeschaltet und verbunden ist (USB-Kabel, Netzwerk oder Bluetooth-Kopplung), und danach „Neu verbinden“ wählen." = "Check that the printer is switched on and connected (USB cable, network or Bluetooth pairing), then choose “Reconnect”.";
 
 /* MARK: Nicht mehr verwendet – wird mit --prune entfernt */
+"Breite und Höhe eines Etiketts in der gewählten Maßeinheit. Breitere Etiketten als die Druckbreite des Modells werden rechts abgeschnitten. Eine Änderung schaltet die Vorlage auf „Benutzerdefiniert“." = "Width and height of a label in the selected unit. Labels wider than the model’s print width are cropped on the right. Changing them switches the stock to “Custom”.";
+"Mit verbundenem Drucker lässt sich die eingelegte Etikettengröße übernehmen." = "With the printer connected, you can use the size of the loaded labels.";
+"Keine Etikettengröße gemeldet" = "No label size reported";
+"Der Drucker hat keine Etikettengröße gemeldet – bitte von Hand eingeben." = "The printer did not report a label size – please enter it manually.";
+"Keine Maße vom Drucker" = "No dimensions from printer";
+"Der Drucker hat Druckbreite oder Etikettenlänge nicht gemeldet. Kalibriere ihn und versuche es erneut." = "The printer did not report the print width or label length. Calibrate it and try again.";
+"Format aus gemeldeter Druckbreite und gemessener Etikettenlänge anlegen" = "Create a format from the reported print width and measured label length";
+"Drucker misst %@ mm Länge – stimmt mit dem Format überein." = "Printer measures %@ mm length – matches the format.";
+"Drucker misst %@ mm Länge (Format: %@ mm) – bitte kalibrieren oder Format prüfen." = "Printer measures %@ mm length (format: %@ mm) – please calibrate or check the format.";
 "Unbekanntes Modell: %@" = "Unknown model: %@";
 "Modell unbekannt" = "Model unknown";
 "Netze bearbeiten" = "Edit Networks";

@@ -194,7 +194,7 @@ struct PrintPrefsPencilMenu: View {
     var body: some View {
         let editor = context.editor
         let usesPrinter = setting.usesPrinterValue(editor.draft)
-        let isReading = editor.readingSetting == setting
+        let isReading = editor.readingSetting == setting || (setting.isMeasurable && editor.isMeasuringMedia)
         HStack(spacing: 2) {
             if isReading {
                 ProgressRing(progress: nil, size: 12, lineWidth: 1.8)
@@ -221,14 +221,29 @@ struct PrintPrefsPencilMenu: View {
                 }
                 .disabled(!setting.supportsPrinterValue)
                 Divider()
-                Button {
-                    afterCommittingTextEditing {
-                        Task { await editor.read(setting, session: context.session) }
+                if setting.isMeasurable {
+                    // Größe und Vorlage: Der Drucker kann nur die Länge messen (Einmessen, ~JC) – erst
+                    // nach Rückfrage, weil er dafür Etiketten vorschiebt.
+                    Button {
+                        afterCommittingTextEditing {
+                            editor.requestMeasurement(session: context.session)
+                        }
+                    } label: {
+                        Label(tr("Vom Drucker lesen – Etikett einmessen …"), systemImage: "ruler")
                     }
-                } label: {
-                    Label(tr("Vom Drucker lesen"), systemImage: "arrow.down.circle")
+                    .disabled(!context.session.canMeasureMedia || editor.isMeasuringMedia
+                              || editor.readingSetting != nil || editor.isReadingAll)
+                } else {
+                    Button {
+                        afterCommittingTextEditing {
+                            Task { await editor.read(setting, session: context.session) }
+                        }
+                    } label: {
+                        Label(tr("Vom Drucker lesen"), systemImage: "arrow.down.circle")
+                    }
+                    .disabled(!setting.isReadable || !context.session.supportsStatus || editor.readingSetting != nil
+                              || editor.isMeasuringMedia)
                 }
-                .disabled(!setting.isReadable || !context.session.supportsStatus || editor.readingSetting != nil)
                 if !setting.supportsPrinterValue && setting.hasDriverDefault {
                     Button {
                         afterCommittingTextEditing {

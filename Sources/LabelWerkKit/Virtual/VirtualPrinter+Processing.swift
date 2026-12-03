@@ -471,8 +471,37 @@ extension VirtualPrinter {
         advanceMedia(labels: labels, lengthDots: labelLengthDots)
     }
 
+    /// Kalibrierung (`~JC`, `~JG`, SGD `ezpl.manual_calibration`): schiebt Etiketten vor und stellt die
+    /// Etikettenlänge auf die der eingelegten Etiketten (``setPhysicalLabelLength(_:)``, nicht bei
+    /// Endlosmaterial) – sofort oder nach der Kalibrierdauer (``setCalibrationTime(_:)``).
     func calibrate() {
         guard !headOpen, !mediaOut else { return }
+        guard let duration = calibrationTime else {
+            finishCalibration()
+            return
+        }
+        guard calibrationTask == nil else { return }
+        calibrationTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            await self?.finishCalibration()
+        }
+    }
+
+    func finishCalibration() {
+        calibrationTask = nil
+        if let fault = pendingCalibrationFault {
+            // Abgebrochene Messung: Etiketten wurden vorgeschoben, die Länge bleibt.
+            pendingCalibrationFault = nil
+            advanceMedia(labels: 1, lengthDots: labelLengthDots)
+            setFault(fault, true)
+            return
+        }
+        guard !headOpen, !mediaOut else { return }
+        let continuous = store.rawValue("ezpl.media_type")?.contains("continuous") == true
+        if !continuous, let physical = physicalLabelLengthDots {
+            store.force("zpl.label_length", String(min(model.maxLabelLengthDots(resolution), max(1, physical))))
+        }
         feed(labels: 2)
         calibrationNeeded = false
     }
@@ -487,6 +516,8 @@ extension VirtualPrinter {
         restartCount += 1
         paused = false
         cancelAllFormats()
+        calibrationTask?.cancel()
+        calibrationTask = nil
         storedFiles = storedFiles.filter { $0.value.drive != "R:" }
         relativeDarkness = 0
         bootDate = Date()
