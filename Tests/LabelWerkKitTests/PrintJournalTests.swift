@@ -99,6 +99,28 @@ struct PrintJournalTests {
         #expect(job.plan.segments.map(\.quantity) == [1, 3])
     }
 
+    @Test("Journal: Nachdruck aus Pause- bzw. zurückgehaltenem Schnittformat ohne Pause und ohne ^XB")
+    func reprintGroupedFormats() throws {
+        let app = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: app) }
+        let data = Data(("~SD15\n^XA\n^FO0,0^FDA^FS\n^PQ20,10,0,N\n^XZ\n"
+                         + "^XA^ST01,02,2026,10,00,00,M^XZ\n^XA\n^FO0,0^FDK^FS\n^PQ3,3,0,Y\n^XB\n^XZ\n").utf8)
+        let written = try #require(try PrintJournal.record(data, queue: "Zebra", jobID: "5", title: "T", user: "u",
+                                                           date: Date(timeIntervalSince1970: 1_794_568_530),
+                                                           printerURI: "tcp://10.0.0.5:9100", printerID: UUID(),
+                                                           printed: 23, status: .completed, in: app))
+        let job = try written.load()
+        #expect(job.totalLabels == 23)
+        let label = String(decoding: try #require(job.labelData(21)), as: UTF8.self)
+        #expect(label.hasSuffix("^FDK^FS\n^PQ1,1,0,Y\n^XZ"))
+        #expect(!label.contains("^XB"))
+        let reprint = String(decoding: try #require(job.reprintData(labels: [10, 11, 22])), as: UTF8.self)
+        #expect(reprint.contains("^FDA^FS\n^PQ2\n^XZ"))
+        #expect(reprint.contains("^FDK^FS\n^PQ1,1,0,Y\n^XZ"))
+        #expect(!reprint.contains("^XB"))
+        #expect(!reprint.contains(",10,0,N"))
+    }
+
     @Test("Aufträge der App schreiben (gleiches Layout) und mit dem System-Journal zusammen lesen")
     func recordAndCombine() throws {
         let system = try makeTempDir()

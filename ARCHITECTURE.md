@@ -1374,14 +1374,29 @@ danach wie gewohnt gerastert).
 
   *Grundlage* (ZPL-Handbuch `^PQq,p,r,o`,
   https://docs.zebra.com/us/en/printers/software/zpl-pg/c-zpl-zpl-commands/r-zpl-pq.html): `p` ist
-  die Zahl der Etiketten zwischen zwei Pausen (im Abschneide-Modus: zwischen zwei Schnitten); `o = Y`
-  unterdrückt die Pause. Der Drucker pausiert bzw. schneidet nach je `p` Etiketten **und am Ende der
-  Menge `q` des Formats**. Früher schrieb LabelWerk `^PQ{n},{N},0,N` in jedes Format – bei
-  einer Seite je Etikett (mehrseitiges Dokument, sortierte Kopien) hielt ein ZD421 mit „Pausieren:
-  Nach Etiketten – 10“ deshalb nach **jedem** Etikett an. `^PP`/`~PP` scheiden aus: `~PP` pausiert
-  sofort, `^PP` erst „nachdem ein oder mehrere Etiketten gedruckt sind“ – beides lässt sich nicht an
-  eine Etikettenzahl binden (…/r-zpl-pp-pp.html). `^XB` (…/r-zpl-xb.html) unterdrückt Schnitt und
-  Rückzug nach dem Format.
+  die Zahl der Etiketten zwischen zwei Pausen (im Abschneide-Modus: zwischen zwei Schnitten); mit
+  `o = N` (Standard) „pausiert der Drucker nach jeder Gruppe von `p` gedruckten Etiketten“, `o = Y`
+  unterdrückt die Pause. Dass er außerdem **am Ende der Menge `q` des Formats** pausiert bzw.
+  schneidet, steht dort **nicht** – es ist beobachtet: Früher schrieb LabelWerk `^PQ{n},{N},0,N` in
+  jedes Format, und bei einer Seite je Etikett (mehrseitiges Dokument, sortierte Kopien) hielt ein
+  ZD421 mit „Pausieren: Nach Etiketten – 10“ (`^PQ1,10,0,N` je Etikett) nach **jedem** Etikett an
+  (Meldung eines Anwenders). Die Aufteilung unten verlässt sich deshalb nur darauf, dass ein Format
+  an seinem Ende pausiert bzw. schneidet, wenn es dort eine Grenze gibt, und sonst `^PQ{n}` ohne `p`
+  (bzw. `^XB`) steht. `^PP`/`~PP` (…/r-zpl-pp-pp.html): `~PP` pausiert sofort; `^PP` „pausiert den
+  Drucker, nachdem das aktuelle Format gedruckt ist“ und ist nicht unmittelbar („mehrere Etiketten
+  können vor der Pause gedruckt werden“). Ein `^PP` im Format an einer Grenze wäre also ebenfalls
+  eine Pause genau dort; es wurde trotzdem nicht gewählt, weil Schneiden alle N ohnehin `^PQ` (`p`,
+  `o = Y`) braucht und so Pause und Schnitt **einen** Mechanismus teilen – und weil `^PP` je Format
+  nicht an echten Druckern getestet ist. `^XB` (…/r-zpl-xb.html) unterdrückt im Schneidemodus
+  Schnitt und Rückzug nach dem Format.
+
+  *Nachdruck und Wiederholung*: Wer ein solches Format erneut sendet, muss alle `^PQ`-Parameter
+  setzen, nicht nur `q` – sonst pausiert z. B. ein Nachdruck `^PQ2,10,0,N` nach seinen 2 Etiketten.
+  Nachdrucke (Backend `lwb_pq_for_reprint`, Kit `Segment.forReprint`, auch „Nachdrucken“ und
+  „Letztes Etikett nochmal“) pausieren nie (`^PQk`) und werden im Schneidemodus geschnitten und
+  ausgegeben (`^PQk,k,0,Y` ohne `^XB`). Nach einem Neustart des Druckers mitten in einer Gruppe
+  (`lwb_pq_for_resend`, `Segment.forResend`) geht der Rest erst bis zur nächsten Grenze
+  (`^PQx,x,0,N`), dann mit dem ursprünglichen `p` – die Pausen bleiben nach Etikett N, 2N … .
 
   *Aufteilung* (`lw_zpl_groups` in C, `ZPLGroups.formats` in Swift, `zpl_groups` in der
   Python-Referenz – identisch): Ein Etikett mit Menge q, vor dem `printed` Etiketten des Auftrags

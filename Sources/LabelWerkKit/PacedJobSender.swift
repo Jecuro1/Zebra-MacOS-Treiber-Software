@@ -256,7 +256,7 @@ public final class PacedJobReprintChoice: @unchecked Sendable {
 ///    Etiketten; beim Beheben gilt die Auswahl aus ``PacedJobReprintChoice`` bzw. der Vorschlag. Sobald
 ///    der Drucker für das nächste Format bereit ist (das unterbrochene Etikett druckt er wegen `^JZY`
 ///    selbst erneut), gehen diese Etiketten in Auftragsreihenfolge als ihre druckenden Formate mit
-///    Menge 1 hinaus (``PacedJobPlan/reprintSegments(forLabels:)``,
+///    Menge 1 und ohne Pause hinaus (``PacedJobPlan/reprintSegments(forLabels:)``,
 ///    ``PacedJobEvent/reprinting(index:total:)``), danach der Rest des Auftrags – auch wenn der Sensor
 ///    das Papierende erst nach dem fertigen Format meldet. Nach dem letzten Format wartet der Sender
 ///    auf eine zweite störungsfreie Statusmeldung: Endet die Rolle genau mit dem letzten Etikett,
@@ -266,7 +266,9 @@ public final class PacedJobReprintChoice: @unchecked Sendable {
 ///    oder Restetiketten, hat er seinen Puffer behalten: weiter warten. Ist er leer, entscheidet der
 ///    Merker (sobald der Drucker bereit ist): vorhanden → er hat inzwischen fertig gedruckt, nichts
 ///    wiederholen; fehlt → er wurde neu gestartet: Kopf samt `^JZY` und die zuletzt gemeldeten
-///    restlichen Exemplare erneut senden (auch ohne vorherigen Fehler). Meldet er den Merker nicht,
+///    restlichen Exemplare erneut senden (auch ohne vorherigen Fehler) – mitten in einer Pause- bzw.
+///    Schnittgruppe zuerst bis zur nächsten Grenze, dann der Rest
+///    (``PacedJobPlan/Segment/forResend(remaining:)``). Meldet er den Merker nicht,
 ///    wird nichts automatisch wiederholt (``PacedJobEvent/uncertain(labels:)``). Ein nur teilweise
 ///    gesendetes Format verwirft `~JX`, dann geht es erneut hinaus.
 public struct PacedJobSender: Sendable {
@@ -545,6 +547,9 @@ private final class PacedJobRun {
         var pending: PacedJobPlan.Segment? = segment
         var inPrinter = segment
         var alreadyPrinted = 0
+        // Nach einem Neustart mitten in einer Pause-/Schnittgruppe: weitere Teile des Rests
+        // (``PacedJobPlan/Segment/forResend(remaining:)``), gesendet, sobald der vorige gedruckt ist.
+        var follow: [PacedJobPlan.Segment] = []
         seenRemaining = segment.quantity
         while true {
             if let toSend = pending {
@@ -575,7 +580,9 @@ private final class PacedJobRun {
             }
             switch try await awaitSegment(inPrinter, alreadyPrinted: alreadyPrinted, progress: progress) {
             case .done:
-                return
+                guard !follow.isEmpty else { return }
+                alreadyPrinted += inPrinter.quantity
+                pending = follow.removeFirst()
             case .connectionLost(let error):
                 try await reconnect(after: error)
                 let status = try await statusAfterReconnect()
@@ -589,17 +596,25 @@ private final class PacedJobRun {
                 let remaining = min(inPrinter.quantity, max(1, seenRemaining))
                 switch try await restartVerdict() {
                 case .kept:
-                    return
+                    guard !follow.isEmpty else { return }
+                    alreadyPrinted += inPrinter.quantity
+                    pending = follow.removeFirst()
                 case .unknown:
                     uncertain += remaining
                     onEvent(.uncertain(labels: remaining))
-                    return
+                    guard !follow.isEmpty else { return }
+                    alreadyPrinted += inPrinter.quantity
+                    pending = follow.removeFirst()
                 case .restarted:
                     try await resendHead()
                     alreadyPrinted += inPrinter.quantity - remaining
-                    let resend = inPrinter.withQuantity(remaining)
-                    pending = resend
-                    onEvent(.resending(labels: resend.quantity))
+                    // Rest so geteilt, dass gewollte Pausen bzw. Schnitte (^PQq,p,0,N/Y) an derselben
+                    // Stelle im Auftrag bleiben; spätere Teile ohne erneutes ^ST (Uhr).
+                    let pieces = inPrinter.forResend(remaining: remaining)
+                    pending = pieces[0]
+                    follow.insert(contentsOf: pieces.dropFirst().map { $0.withoutClockFormats(characters: characters) },
+                                  at: 0)
+                    onEvent(.resending(labels: remaining))
                 }
             }
         }

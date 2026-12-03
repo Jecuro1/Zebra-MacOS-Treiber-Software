@@ -1291,7 +1291,17 @@ class EncoderConformanceTest(unittest.TestCase):
         processed = [bm for bm in (ref.preprocess(ref.dither(lum, w, h, s.dither, s.threshold), s.clamped(),
                                                   case.max_width or 0)
                                    for w, h, lum in fitted) if bm is not None]
-        labels = len(ref.label_sequence(len(processed), case.copies, case.collate))
+        sequence = ref.label_sequence(len(processed), case.copies, case.collate)
+        labels = len(sequence)
+        clamped = s.clamped()
+        every = clamped.pause_every if clamped.pause_every > 0 else clamped.cut_every
+        if s.language == "ZPL" and every > 0:
+            # Pausieren/Schneiden alle N (§8): ein Etikett wird in bis zu drei Formate geteilt.
+            labels, printed = 0, 0
+            for index, (_, quantity) in enumerate(sequence):
+                labels += len(ref.zpl_groups(printed, quantity, every, clamped.pause_every > 0,
+                                             last=index == len(sequence) - 1))
+                printed += quantity
         self.assertEqual(len(label_starts(python, s.language, s.clamped().control_chars)), labels,
                          "Referenz: Anzahl Etiketten in %s" % case.name)
 

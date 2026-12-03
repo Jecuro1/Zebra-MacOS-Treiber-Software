@@ -318,6 +318,198 @@ bool lwb_format_with_quantity(const uint8_t *data, size_t len, lwb_prefixes pref
     return !out->failed;
 }
 
+/* Liest die Parameter von ^PQ ab data[i] (direkt nach „PQ“) mit dem Trennzeichen `delimiter`;
+ * liefert das Ende der Parameterliste (höchstens fünf Parameter q,p,r,o,e). */
+static size_t read_pq(const uint8_t *data, size_t len, size_t i, lwb_prefixes p, lwb_pq *pq)
+{
+    long values[3] = { 0, 0, 0 };
+    bool override = false;
+    size_t j = i;
+    for (int index = 0; index < 5; index++) {
+        size_t start = j;
+        while (j < len && data[j] != p.delimiter && data[j] != p.format && data[j] != p.control &&
+               data[j] != '\r' && data[j] != '\n')
+            j++;
+        size_t k = start;
+        while (k < j && data[k] == ' ')
+            k++;
+        if (index < 3)
+            read_number(data, j, k, &values[index]);
+        else if (index == 3)
+            override = k < j && upper(data[k]) == 'Y';
+        if (j >= len || data[j] != p.delimiter || index == 4)
+            break;
+        j++;   /* Trennzeichen */
+    }
+    pq->quantity = values[0] > 0 ? values[0] : 1;
+    pq->group = values[1];
+    pq->replicates = values[2];
+    pq->override = override;
+    return j;
+}
+
+/* Lage von ^PQ, ^XB und ^XZ in einem Format. */
+typedef struct pq_layout {
+    bool have_pq, have_xb, have_xz;
+    size_t pq_start, pq_end;   /* Parameterliste */
+    size_t xb_start, xb_end;   /* ^XB samt Zeilenende */
+    size_t xz;
+    uint8_t xz_prefix;         /* Formatzeichen vor ^XZ */
+    uint8_t delimiter;         /* Trennzeichen bei ^PQ bzw. ^XZ */
+    lwb_pq pq;
+} pq_layout;
+
+static void scan_pq_layout(const uint8_t *data, size_t len, lwb_prefixes prefixes, pq_layout *l)
+{
+    memset(l, 0, sizeof(*l));
+    l->pq.quantity = 1;
+    l->delimiter = prefixes.delimiter;
+    size_t i = 0;
+    while (i < len) {
+        lwb_prefixes before = prefixes;
+        scan_result r = scan_command(data, len, i, true, &prefixes);
+        if (r.step == SCAN_COMMAND && r.format) {
+            if (r.cmd[0] == 'P' && r.cmd[1] == 'Q' && !l->have_pq) {
+                l->have_pq = true;
+                l->pq_start = r.next;
+                l->pq_end = read_pq(data, len, r.next, prefixes, &l->pq);
+                l->delimiter = prefixes.delimiter;
+                i = l->pq_end;
+                continue;
+            }
+            if (r.cmd[0] == 'X' && r.cmd[1] == 'B' && !l->have_xb) {
+                size_t end = r.next;
+                if (end < len && data[end] == '\r')
+                    end++;
+                if (end < len && data[end] == '\n')
+                    end++;
+                l->have_xb = true;
+                l->pq.hold = true;
+                l->xb_start = i;
+                l->xb_end = end;
+            } else if (r.cmd[0] == 'X' && r.cmd[1] == 'Z') {
+                l->have_xz = true;
+                l->xz = i;
+                l->xz_prefix = before.format;
+                if (!l->have_pq)
+                    l->delimiter = before.delimiter;
+                return;
+            }
+        }
+        i = r.next > len ? len : r.next;
+    }
+}
+
+void lwb_format_pq(const uint8_t *data, size_t len, lwb_prefixes prefixes, lwb_pq *pq)
+{
+    pq_layout l;
+    scan_pq_layout(data, len, prefixes, &l);
+    *pq = l.pq;
+}
+
+static void append_pq_parameters(lw_buf *out, const lwb_pq *pq, uint8_t delimiter)
+{
+    long quantity = pq->quantity < 1 ? 1 : pq->quantity;
+    if (pq->group <= 0 && pq->replicates <= 0 && !pq->override)
+        lw_buf_printf(out, "%ld", quantity);
+    else
+        lw_buf_printf(out, "%ld%c%ld%c%ld%c%c", quantity, (char)delimiter, pq->group > 0 ? pq->group : 0,
+                      (char)delimiter, pq->replicates > 0 ? pq->replicates : 0, (char)delimiter,
+                      pq->override ? 'Y' : 'N');
+}
+
+bool lwb_format_with_pq(const uint8_t *data, size_t len, lwb_prefixes prefixes, const lwb_pq *pq, lw_buf *out)
+{
+    lw_buf_reset(out);
+    pq_layout l;
+    scan_pq_layout(data, len, prefixes, &l);
+    if (!l.have_xz)
+        return false;
+    bool drop_xb = l.have_xb && !pq->hold;
+    /* Änderungen in Reihenfolge: ^PQ-Parameter ersetzen (bzw. ^PQ vor ^XZ einfügen), ^XB entfernen. */
+    size_t edit_start[2], edit_end[2];
+    int edit_kind[2];   /* 0 = ^PQ-Parameter, 1 = ^PQ einfügen, 2 = ^XB entfernen */
+    int edits = 0;
+    if (l.have_pq) {
+        edit_start[edits] = l.pq_start;
+        edit_end[edits] = l.pq_end;
+        edit_kind[edits++] = 0;
+    } else {
+        edit_start[edits] = l.xz;
+        edit_end[edits] = l.xz;
+        edit_kind[edits++] = 1;
+    }
+    if (drop_xb) {
+        edit_start[edits] = l.xb_start;
+        edit_end[edits] = l.xb_end;
+        edit_kind[edits++] = 2;
+        if (edit_start[1] < edit_start[0]) {
+            size_t s = edit_start[0], e = edit_end[0];
+            int k = edit_kind[0];
+            edit_start[0] = edit_start[1];
+            edit_end[0] = edit_end[1];
+            edit_kind[0] = edit_kind[1];
+            edit_start[1] = s;
+            edit_end[1] = e;
+            edit_kind[1] = k;
+        }
+    }
+    size_t cursor = 0;
+    for (int k = 0; k < edits; k++) {
+        lw_buf_append(out, data + cursor, edit_start[k] - cursor);
+        if (edit_kind[k] == 0) {
+            append_pq_parameters(out, pq, l.delimiter);
+        } else if (edit_kind[k] == 1) {
+            lw_buf_printf(out, "%cPQ", (char)l.xz_prefix);
+            append_pq_parameters(out, pq, l.delimiter);
+            lw_buf_append_byte(out, '\n');
+        }
+        cursor = edit_end[k];
+    }
+    lw_buf_append(out, data + cursor, len - cursor);
+    return !out->failed;
+}
+
+lwb_pq lwb_pq_for_reprint(const lwb_pq *format, long quantity)
+{
+    lwb_pq pq = *format;
+    pq.quantity = quantity < 1 ? 1 : quantity;
+    if (format->override && format->group > 0) {
+        pq.group = pq.quantity;   /* Schneidemodus: am Ende schneiden und ausgeben */
+        pq.hold = false;
+    } else {
+        pq.group = 0;             /* nie pausieren */
+    }
+    return pq;
+}
+
+size_t lwb_pq_for_resend(const lwb_pq *format, long remaining, lwb_pq pieces[2])
+{
+    long quantity = format->quantity < 1 ? 1 : format->quantity;
+    if (remaining < 1)
+        remaining = 1;
+    if (remaining > quantity)
+        remaining = quantity;
+    long done = quantity - remaining;
+    pieces[0] = *format;
+    pieces[0].quantity = remaining;
+    if (format->group <= 0 || done == 0 || done % format->group == 0)
+        return 1;   /* Stand auf einer Grenze: Rest mit demselben p */
+    long to_boundary = format->group - done % format->group;
+    if (to_boundary >= remaining) {
+        /* Der Rest endet vor bzw. an der nächsten Grenze – wie das Format: Pause/Schnitt (bzw. ^XB)
+         * an seinem Ende. */
+        pieces[0].group = remaining;
+        return 1;
+    }
+    pieces[0].quantity = to_boundary;
+    pieces[0].group = to_boundary;
+    pieces[0].hold = false;
+    pieces[1] = *format;
+    pieces[1].quantity = remaining - to_boundary;
+    return 2;
+}
+
 /* ------------------------------------------------------------------------------------------ */
 /* ~HS                                                                                        */
 /* ------------------------------------------------------------------------------------------ */

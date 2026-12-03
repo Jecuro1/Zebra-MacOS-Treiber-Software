@@ -315,6 +315,14 @@ typedef struct job {
     long outstanding_quantity;
     long outstanding_remaining;   /* zuletzt gemeldete Restetiketten (> 0) */
     bool outstanding_seen;        /* Drucker hat das Format schon gemeldet (Puffer/Rest) */
+    /* ^PQ, mit dem das offene Format gesendet wird (outstanding_rewrite; sonst unverändert): Nachdruck
+     * ohne Pause, nach einem Neustart der Rest bis zur nächsten Pause-/Schnittgrenze. */
+    lwb_pq outstanding_pq;
+    bool outstanding_rewrite;
+    /* Nach einem Neustart mitten in einer Pause-/Schnittgruppe: zweiter Teil des Rests (dasselbe
+     * Format mit dem ursprünglichen p), gesendet, sobald der erste Teil gedruckt ist. */
+    bool follow_active;
+    lwb_pq follow_pq;
 
     long labels_done;
     long labels_total;            /* 0 = unbekannt */
@@ -1027,14 +1035,15 @@ static int handle_reasons(job *j, const lwb_host_status *status, unsigned *reaso
     return 0;
 }
 
-/* Sendet das offene Format (mit der Restmenge, falls kleiner). */
+/* Sendet das offene Format (mit j->outstanding_pq, falls umgeschrieben). */
 static int send_outstanding(job *j)
 {
     int rc;
     lw_buf data;
     lw_buf_init(&data);
-    if (!lwb_format_with_quantity(j->outstanding.data, j->outstanding.len, j->outstanding_prefixes,
-                                  j->outstanding_quantity, &data)) {
+    if (!j->outstanding_rewrite ||
+        !lwb_format_with_pq(j->outstanding.data, j->outstanding.len, j->outstanding_prefixes, &j->outstanding_pq,
+                            &data)) {
         lw_buf_reset(&data);
         lw_buf_append(&data, j->outstanding.data, j->outstanding.len);
     }
@@ -1160,7 +1169,10 @@ static int resume_after_reconnect(job *j, int verdict, bool busy, lwb_prefixes e
             j->labels_uncertain += remaining;
             return 0;
         }
-        /* Neu gestartet: Kopf, ^JZY, Merker und die restlichen Etiketten erneut senden. */
+        /* Neu gestartet: Kopf, ^JZY, Merker und die restlichen Etiketten erneut senden – so geteilt,
+         * dass Pausen bzw. Schnitte (^PQq,p,0,N/Y) an derselben Stelle im Auftrag bleiben. */
+        lwb_pq pieces[2];
+        size_t piece_count = lwb_pq_for_resend(&j->outstanding_pq, remaining, pieces);
         if (remaining < j->outstanding_quantity) {
             long printed = j->outstanding_quantity - remaining;
             if (j->outstanding_is_reprint) {
@@ -1171,15 +1183,27 @@ static int resume_after_reconnect(job *j, int verdict, bool busy, lwb_prefixes e
                              printed);
                 j->labels_done += printed;
             }
-            j->outstanding_quantity = remaining;
         }
+        if (piece_count == 2 && j->follow_active) {
+            /* Kommt nicht vor (ein erster Teil endet an einer Grenze); sicherheitshalber ungeteilt. */
+            pieces[0] = j->outstanding_pq;
+            pieces[0].quantity = remaining;
+            piece_count = 1;
+        }
+        if (piece_count == 2) {
+            j->follow_active = true;
+            j->follow_pq = pieces[1];
+        }
+        j->outstanding_pq = pieces[0];
+        j->outstanding_rewrite = true;
+        j->outstanding_quantity = pieces[0].quantity;
         message("INFO", "Drucker wurde neu gestartet – %ld Etikett(en) werden erneut gesendet.", remaining);
         rc = resend_session(j, j->outstanding_prefixes);
         if (rc != 0)
             return rc;
         j->outstanding_written = false;
         j->outstanding_seen = false;
-        j->outstanding_remaining = remaining;
+        j->outstanding_remaining = j->outstanding_quantity;
         return send_outstanding(j);
     }
     if (verdict == PRINTER_RESTARTED && (j->session_armed || j->prologue.len > 0)) {
@@ -1248,6 +1272,34 @@ static int recover(job *j)
 }
 
 /*
+ * Zweiten Teil des Rests nach einem Neustart (follow_pq) als offenes Format senden – dasselbe Format
+ * mit dem ursprünglichen p. 0 = gesendet, -2 = Abbruch, -3 = aufgegeben.
+ */
+static int send_follow(job *j)
+{
+    int rc;
+    j->follow_active = false;
+    j->outstanding_pq = j->follow_pq;
+    j->outstanding_rewrite = true;
+    j->outstanding_quantity = j->follow_pq.quantity;
+    j->outstanding_remaining = j->follow_pq.quantity;
+    j->outstanding_written = false;
+    j->outstanding_seen = false;
+    for (;;) {
+        rc = switch_prefixes(j, j->outstanding_prefixes);
+        if (rc == 0)
+            rc = send_outstanding(j);
+        if (rc != -1)
+            return rc;
+        rc = recover(j);   /* sendet ein nicht vollständig angekommenes Format selbst erneut */
+        if (rc != 0)
+            return rc;
+        if (j->outstanding_written)
+            return 0;
+    }
+}
+
+/*
  * Wartet, bis der Drucker nichts mehr zu tun hat (offenes Format vollständig gedruckt, kein
  * Fehler). Liest währenddessen die Eingabe weiter (pump_input). 0 = bereit, -2 = Abbruch,
  * -3 = aufgegeben.
@@ -1308,9 +1360,19 @@ static int wait_until_idle(job *j)
                                      j->labels_done, j->outstanding_quantity);
                         j->labels_done += j->outstanding_quantity;
                     }
+                    if (j->follow_active) {
+                        /* Erster Teil nach einem Neustart fertig (samt gewollter Pause): den Rest senden. */
+                        int rc = send_follow(j);
+                        if (rc != 0)
+                            return rc;
+                        idle_streak = 0;
+                        last_answer = now_ms();
+                        continue;
+                    }
                     j->outstanding_active = false;
                     j->outstanding_is_reprint = false;
                     j->outstanding_quantity = 0;
+                    j->outstanding_rewrite = false;
                     lw_buf_reset(&j->outstanding);
                 }
                 return 0;
@@ -1397,6 +1459,18 @@ static int send_prepared(job *j, lwb_prefixes start, lwb_prefixes after, long qu
     j->outstanding_remaining = quantity;
     j->outstanding_seen = false;
     j->outstanding_is_reprint = reprint;
+    j->follow_active = false;
+    lwb_pq format_pq;
+    lwb_format_pq(j->outstanding.data, j->outstanding.len, start, &format_pq);
+    if (reprint) {
+        /* Nachdruck: nie pausieren; im Schneidemodus schneiden und ausgeben (kein ^XB). */
+        j->outstanding_pq = lwb_pq_for_reprint(&format_pq, quantity);
+        j->outstanding_rewrite = true;
+    } else {
+        j->outstanding_pq = format_pq;
+        j->outstanding_pq.quantity = quantity;
+        j->outstanding_rewrite = quantity != format_pq.quantity;
+    }
     report_progress(j, false);
     for (;;) {
         rc = send_outstanding(j);
@@ -1426,7 +1500,8 @@ static int switch_prefixes_paced(job *j, lwb_prefixes to)
 /*
  * Nächster Schritt eines Nachdrucks (der Drucker ist bereit): einen vorgemerkten Nachdruck beginnen
  * (Etiketten aus den gemerkten Formaten wählen) bzw. das nächste seiner Formate senden – mit ^PQ =
- * Zahl der Etiketten daraus. 0 = weiter, -2 = Abbruch, -3 = aufgegeben.
+ * Zahl der Etiketten daraus, ohne Pause und im Schneidemodus geschnitten (lwb_pq_for_reprint, in
+ * send_prepared). 0 = weiter, -2 = Abbruch, -3 = aufgegeben.
  */
 static int reprint_step(job *j)
 {

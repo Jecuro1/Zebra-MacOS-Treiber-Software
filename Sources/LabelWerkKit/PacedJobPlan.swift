@@ -28,23 +28,159 @@ public struct PacedJobPlan: Sendable, Hashable {
         public var quantity: Int
         /// Byte-Bereich der `^PQ`-Menge in ``data`` (`nil`, wenn das Format kein `^PQ` hat).
         public var quantityRange: Range<Int>?
+        /// Die übrigen Werte von `^PQq,p,r,o` des druckenden Formats (`nil` ohne `^PQ`).
+        public var quantityCommand: QuantityCommand?
+        /// `^XB` (samt Zeilenende) im druckenden Format: im Schneidemodus kein Schnitt und kein
+        /// Rückzug am Formatende (`nil` ohne).
+        public var holdRange: Range<Int>?
 
-        public init(data: Data, quantity: Int, quantityRange: Range<Int>? = nil) {
+        /// `^PQq,p,r,o` eines Formats (ohne die Menge q, siehe ``Segment/quantity``). Mit p > 0
+        /// pausiert der Drucker (o = N) bzw. schneidet ohne Pause (o = Y) nach je p Etiketten und –
+        /// beobachtet am ZD421, nicht dokumentiert – am Ende der Menge (ARCHITECTURE.md §8).
+        public struct QuantityCommand: Sendable, Hashable {
+            /// p (0 = ohne Pause bzw. Schnitt).
+            public var group: Int
+            /// r (Wiederholungen serialisierter Felder).
+            public var replicates: Int
+            /// o = Y („Pause übergehen“): mit p > 0 Schnitt statt Pause.
+            public var overridePause: Bool
+            /// Byte-Bereich aller Parameter nach „PQ“ in ``Segment/data``.
+            public var parameters: Range<Int>
+            /// Trennzeichen der Parameter.
+            public var delimiter: UInt8
+
+            public init(group: Int = 0, replicates: Int = 0, overridePause: Bool = false, parameters: Range<Int>,
+                        delimiter: UInt8 = 0x2C) {
+                self.group = group
+                self.replicates = replicates
+                self.overridePause = overridePause
+                self.parameters = parameters
+                self.delimiter = delimiter
+            }
+
+            /// Schnittformat (o = Y mit p > 0).
+            public var cuts: Bool { overridePause && group > 0 }
+        }
+
+        public init(data: Data, quantity: Int, quantityRange: Range<Int>? = nil,
+                    quantityCommand: QuantityCommand? = nil, holdRange: Range<Int>? = nil) {
             self.data = data
             self.quantity = max(1, quantity)
             self.quantityRange = quantityRange
+            self.quantityCommand = quantityCommand
+            self.holdRange = holdRange
         }
 
-        /// Dasselbe Segment mit einer anderen Menge (z. B. nur noch die restlichen Exemplare nach
-        /// einem Verbindungsabbruch). Ohne `^PQ` und mit `quantity == 1` unverändert.
+        /// Für einen Nachdruck von `quantity` Etiketten: Ein Nachdruck pausiert nie (`^PQk`, bei
+        /// Wiederholungen `^PQk,0,r,N`) und wird im Schneidemodus geschnitten und ausgegeben (aus einem
+        /// Schnittformat `^PQk,k,0,Y` ohne `^XB`). Sonst bliebe `^PQk,p,0,N` stehen, und der Drucker
+        /// pausierte nach dem Nachdruck – bzw. hielte ihn mit `^XB` bis zum nächsten Auftrag zurück.
+        public func forReprint(quantity: Int) -> Segment {
+            guard let command = quantityCommand else { return self }   // ohne ^PQ: Menge 1
+            if command.cuts {
+                return rewritten(quantity: quantity, group: quantity, keepHold: false)
+            }
+            return rewritten(quantity: quantity, group: 0, keepHold: true)
+        }
+
+        /// Die restlichen `remaining` Exemplare nach einem Neustart des Druckers, ohne Pausen bzw.
+        /// Schnitte zu verschieben: Liegt der Stand (``quantity`` − `remaining`) auf einer Grenze von p,
+        /// ein Segment mit demselben p; sonst zuerst bis zur nächsten Grenze (`^PQx,x,0,o`, ohne `^XB`),
+        /// dann der Rest mit dem ursprünglichen p. Endet der Rest vor der nächsten Grenze, pausiert bzw.
+        /// schneidet er wie das Format an seinem Ende.
+        public func forResend(remaining: Int) -> [Segment] {
+            let remaining = min(quantity, max(1, remaining))
+            let done = quantity - remaining
+            guard done > 0 else { return [self] }
+            guard let command = quantityCommand else { return [self] }
+            let group = command.group
+            if group <= 0 || done % group == 0 {
+                return [rewritten(quantity: remaining, group: group, keepHold: true)]
+            }
+            let toBoundary = group - done % group
+            if toBoundary >= remaining {
+                return [rewritten(quantity: remaining, group: remaining, keepHold: true)]
+            }
+            return [rewritten(quantity: toBoundary, group: toBoundary, keepHold: false),
+                    rewritten(quantity: remaining - toBoundary, group: group, keepHold: true)]
+        }
+
+        /// Ersetzt alle `^PQ`-Parameter (Menge `quantity`, p = `group`, r und o bleiben) und entfernt ohne
+        /// `keepHold` ein `^XB`. Ohne `^PQ` unverändert.
+        private func rewritten(quantity: Int, group: Int, keepHold: Bool) -> Segment {
+            guard let command = quantityCommand else { return self }
+            let quantity = max(1, quantity)
+            let group = max(0, group)
+            let delimiter = String(UnicodeScalar(command.delimiter))
+            let text: String
+            if group == 0 && command.replicates <= 0 && !command.overridePause {
+                text = String(quantity)
+            } else {
+                text = [String(quantity), String(group), String(max(0, command.replicates)),
+                        command.overridePause ? "Y" : "N"].joined(separator: delimiter)
+            }
+            var edits: [(range: Range<Int>, bytes: [UInt8], parameters: Bool)] = [(command.parameters, Array(text.utf8), true)]
+            if !keepHold, let hold = holdRange { edits.append((hold, [], false)) }
+            edits.sort { $0.range.lowerBound < $1.range.lowerBound }
+            let source = [UInt8](data)
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(source.count + text.utf8.count)
+            var cursor = 0
+            var parameters = command.parameters
+            for edit in edits {
+                bytes.append(contentsOf: source[cursor..<edit.range.lowerBound])
+                if edit.parameters { parameters = bytes.count..<(bytes.count + edit.bytes.count) }
+                bytes.append(contentsOf: edit.bytes)
+                cursor = edit.range.upperBound
+            }
+            bytes.append(contentsOf: source[cursor...])
+            var hold: Range<Int>?
+            if keepHold, let old = holdRange {
+                let delta = old.lowerBound >= command.parameters.upperBound ? parameters.count - command.parameters.count : 0
+                hold = (old.lowerBound + delta)..<(old.upperBound + delta)
+            }
+            var newCommand = command
+            newCommand.group = group
+            newCommand.parameters = parameters
+            let digits = String(quantity).utf8.count
+            return Segment(data: Data(bytes), quantity: quantity,
+                           quantityRange: parameters.lowerBound..<(parameters.lowerBound + digits),
+                           quantityCommand: newCommand, holdRange: hold)
+        }
+
+        /// Dasselbe Segment mit verschobenen Byte-Bereichen (`shift` liefert die Verschiebung für eine
+        /// Position); die Daten setzt der Aufrufer.
+        func shiftingRanges(_ shift: (Int) -> Int) -> Segment {
+            func move(_ range: Range<Int>) -> Range<Int> {
+                let delta = shift(range.lowerBound)
+                return (range.lowerBound + delta)..<(range.upperBound + delta)
+            }
+            var copy = self
+            copy.quantityRange = quantityRange.map(move)
+            copy.quantityCommand?.parameters = quantityCommand.map { move($0.parameters) } ?? 0..<0
+            copy.holdRange = holdRange.map(move)
+            return copy
+        }
+
+        /// Dasselbe Segment mit einer anderen Menge; p, r, o und `^XB` bleiben (für Nachdruck und
+        /// Wiederholung ``forReprint(quantity:)`` bzw. ``forResend(remaining:)``). Ohne `^PQ`
+        /// unverändert.
         public func withQuantity(_ quantity: Int) -> Segment {
             let quantity = max(1, quantity)
             guard quantity != self.quantity else { return self }
             guard let range = quantityRange else { return self }
             var bytes = [UInt8](data)
-            bytes.replaceSubrange(range, with: Array(String(quantity).utf8))
-            let newRange = range.lowerBound..<(range.lowerBound + String(quantity).utf8.count)
-            return Segment(data: Data(bytes), quantity: quantity, quantityRange: newRange)
+            let digits = Array(String(quantity).utf8)
+            bytes.replaceSubrange(range, with: digits)
+            let delta = digits.count - range.count
+            var result = shiftingRanges { $0 >= range.upperBound ? delta : 0 }
+            result.data = Data(bytes)
+            result.quantity = quantity
+            result.quantityRange = range.lowerBound..<(range.lowerBound + digits.count)
+            if let parameters = quantityCommand?.parameters, parameters.contains(range.lowerBound) {
+                result.quantityCommand?.parameters = parameters.lowerBound..<(parameters.upperBound + delta)
+            }
+            return result
         }
 
         /// Für einen Nachdruck: ohne die nicht druckenden Formate, die die Echtzeituhr stellen
@@ -55,11 +191,11 @@ public struct PacedJobPlan: Sendable, Hashable {
             let (stripped, removed) = PacedJobPlan.removingStaleCommands(from: data, characters: characters,
                                                                          calibration: false)
             guard !removed.isEmpty else { return self }
-            let range = quantityRange.map { range -> Range<Int> in
-                let shift = removed.filter { $0.upperBound <= range.lowerBound }.reduce(0) { $0 + $1.count }
-                return (range.lowerBound - shift)..<(range.upperBound - shift)
+            var result = shiftingRanges { position in
+                -removed.filter { $0.upperBound <= position }.reduce(0) { $0 + $1.count }
             }
-            return Segment(data: stripped, quantity: quantity, quantityRange: range)
+            result.data = stripped
+            return result
         }
     }
 
@@ -103,7 +239,8 @@ public struct PacedJobPlan: Sendable, Hashable {
 
     /// Formate zum Nachdrucken der Etiketten `numbers` (1-basiert; doppelte und ungültige werden
     /// verworfen) in Auftragsreihenfolge: je Etikett sein Format mit Menge 1; aufeinanderfolgende
-    /// Etiketten desselben `^PQ`-Formats werden zu einem Format mit der passenden Menge zusammengefasst.
+    /// Etiketten desselben `^PQ`-Formats werden zu einem Format mit der passenden Menge zusammengefasst
+    /// (``Segment/forReprint(quantity:)``: ohne Pause, im Schneidemodus geschnitten).
     /// Serialisierte Felder (`^SN`/`^SF`) beginnen dabei wieder mit dem Startwert des Formats. Formate,
     /// die nur die Uhr stellen (`^ST`), entfallen (``Segment/withoutClockFormats(characters:)``).
     public func reprintSegments(forLabels numbers: [Int]) -> [Segment] {
@@ -112,7 +249,7 @@ public struct PacedJobPlan: Sendable, Hashable {
         var current: (segment: Int, count: Int, lastCopy: Int)?
         func flush() {
             guard let group = current else { return }
-            result.append(segments[group.segment].withQuantity(group.count).withoutClockFormats(characters: characters))
+            result.append(segments[group.segment].forReprint(quantity: group.count).withoutClockFormats(characters: characters))
             current = nil
         }
         for number in sorted {
@@ -129,10 +266,11 @@ public struct PacedJobPlan: Sendable, Hashable {
     }
 
     /// Daten eines einzelnen Etiketts zum Anzeigen oder Nachdrucken: Kopf (Einstellungen, Downloads)
-    /// und das Format des Etiketts mit Menge 1.
+    /// und das Format des Etiketts mit Menge 1 (``Segment/forReprint(quantity:)``: ohne Pause, im
+    /// Schneidemodus geschnitten und ausgegeben).
     public func labelData(_ number: Int) -> Data? {
         guard let place = location(ofLabel: number) else { return nil }
-        return prologue + segments[place.segment].withQuantity(1).data
+        return prologue + segments[place.segment].forReprint(quantity: 1).data
     }
 
     /// Entfernt aus `data` nicht druckende Formate mit `^ST` (Uhr stellen) und – mit `calibration` –
@@ -226,9 +364,10 @@ public struct PacedJobPlan: Sendable, Hashable {
             }
             index = format.end
             if format.prints {
-                let range = format.quantityRange.map { $0.lowerBound - segmentStart..<$0.upperBound - segmentStart }
-                segments.append(Segment(data: Data(bytes[segmentStart..<format.end]), quantity: format.quantity,
-                                        quantityRange: range))
+                let segment = Segment(data: Data(bytes[segmentStart..<format.end]), quantity: format.quantity,
+                                      quantityRange: format.quantityRange, quantityCommand: format.quantityCommand,
+                                      holdRange: format.holdRange)
+                segments.append(segment.shiftingRanges { _ in -segmentStart })
                 segmentStart = format.end
             }
         }
@@ -277,6 +416,8 @@ public struct PacedJobPlan: Sendable, Hashable {
         var prints: Bool
         var quantity: Int
         var quantityRange: Range<Int>?
+        var quantityCommand: Segment.QuantityCommand?
+        var holdRange: Range<Int>?
         /// Enthält `^ST` (Echtzeituhr stellen).
         var setsClock = false
     }
@@ -292,6 +433,8 @@ public struct PacedJobPlan: Sendable, Hashable {
         var storesFormat = false
         var quantity = 1
         var quantityRange: Range<Int>?
+        var quantityCommand: Segment.QuantityCommand?
+        var holdRange: Range<Int>?
         var setsClock = false
         var inFieldData = false
         while index < bytes.count {
@@ -302,7 +445,8 @@ public struct PacedJobPlan: Sendable, Hashable {
             let name = String(decoding: [upper(bytes[index + 1]), upper(bytes[index + 2])], as: UTF8.self)
             if name == "XZ" {
                 return ScannedFormat(end: index + 3, prints: prints && !storesFormat, quantity: quantity,
-                                     quantityRange: quantityRange, setsClock: setsClock)
+                                     quantityRange: quantityRange, quantityCommand: quantityCommand,
+                                     holdRange: holdRange, setsClock: setsClock)
             }
             if inFieldData && name != "FS" {
                 // Innerhalb von ^FD … ^FS beendet nur ^FS (bzw. ^XZ) das Feld – andere Präfixe sind
@@ -328,6 +472,14 @@ public struct PacedJobPlan: Sendable, Hashable {
                     quantity = max(1, min(value, 99_999_999))
                     quantityRange = digitsStart..<cursor
                 }
+                quantityCommand = quantityParameters(bytes, from: index + 3, characters: characters)
+            case "XB" where holdRange == nil:
+                var end = index + 3
+                if end < bytes.count, bytes[end] == 0x0D { end += 1 }
+                if end < bytes.count, bytes[end] == 0x0A { end += 1 }
+                holdRange = index..<end
+                index = end
+                continue
             case "GF":
                 if let end = binaryGraphicEnd(bytes, at: index, delimiter: characters.delimiter, prefixes: [fp, characters.controlPrefix]) {
                     index = end
@@ -339,6 +491,38 @@ public struct PacedJobPlan: Sendable, Hashable {
             index += 3
         }
         return nil
+    }
+
+    /// Parameter von `^PQq,p,r,o,e` ab `start` (direkt nach „PQ“): bis zum nächsten Präfix bzw.
+    /// Zeilenende, höchstens fünf.
+    private static func quantityParameters(_ bytes: [UInt8], from start: Int,
+                                           characters: ControlCharacters) -> Segment.QuantityCommand {
+        var values: [String] = []
+        var cursor = start
+        var current: [UInt8] = []
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            if byte == characters.formatPrefix || byte == characters.controlPrefix || byte == 0x0D || byte == 0x0A {
+                break
+            }
+            if byte == characters.delimiter {
+                if values.count == 4 { break }
+                values.append(String(decoding: current, as: UTF8.self))
+                current.removeAll()
+            } else {
+                current.append(byte)
+            }
+            cursor += 1
+        }
+        values.append(String(decoding: current, as: UTF8.self))
+        func number(_ index: Int) -> Int {
+            guard index < values.count else { return 0 }
+            let digits = values[index].trimmingCharacters(in: .whitespaces).prefix { ("0"..."9").contains($0) }
+            return min(Int(digits) ?? 0, 99_999_999)
+        }
+        let override = values.count > 3 && values[3].trimmingCharacters(in: .whitespaces).uppercased().hasPrefix("Y")
+        return Segment.QuantityCommand(group: number(1), replicates: number(2), overridePause: override,
+                                       parameters: start..<cursor, delimiter: characters.delimiter)
     }
 
     /// `^GF{a},{b},{c},{d},{daten}` mit Format `B`/`C`: Ende der Binärdaten (`b` Bytes nach dem

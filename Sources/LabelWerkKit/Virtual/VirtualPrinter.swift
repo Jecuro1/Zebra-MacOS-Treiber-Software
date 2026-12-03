@@ -95,6 +95,7 @@ public actor VirtualPrinter: PrinterConnection {
     var mediaOut = false
     var ribbonOut = false
     var simulatedWarnings: PrinterWarningFlags = []
+    var simulatedErrors: PrinterErrorFlags = []
     var calibrationNeeded = false
     /// Länge der eingelegten Etiketten in Punkten, die `~JC` misst (`nil` = Einstellung bleibt).
     var physicalLabelLengthDots: Int?
@@ -400,6 +401,12 @@ public actor VirtualPrinter: PrinterConnection {
     /// Zusätzliche Warnungen in `~HQES` (z. B. `cleanPrinthead`, `paperNearEnd`).
     public func setWarnings(_ warnings: PrinterWarningFlags) {
         simulatedWarnings = warnings
+    }
+
+    /// Zusätzliche Fehlerbits in `~HQES` (z. B. Kiosk-Bits wie `paperFeedError`); halten den Druck
+    /// nicht an.
+    public func setErrors(_ errors: PrinterErrorFlags) {
+        simulatedErrors = errors
     }
 
     /// Simuliert ältere Firmware ohne JSON-SGD (`false`) bzw. Link-OS (`true`).

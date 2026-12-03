@@ -50,6 +50,26 @@ struct PrinterClientTests {
         #expect(!recovered.hasAlert(kind))
     }
 
+    /// Kiosk-Fehlerbits (~HQES, nur KR403/KR203): Ein noch nicht identifizierter Client identifiziert
+    /// den Drucker, bevor er sie verwirft – beim Kioskdrucker bleibt der Fehler, beim ZD421 nicht.
+    @Test("Kiosk-Fehlerbits ohne Identität: erst identifizieren, dann auswerten", arguments: [true, false])
+    func kioskBitsIdentifyFirst(kiosk: Bool) async throws {
+        var model = KitTestSupport.zd421t
+        if kiosk {
+            model.id = "kr403-test"
+            model.name = "KR403"
+        }
+        let printer = try await KitTestSupport.makePrinter(model: model)
+        let client = await KitTestSupport.makeClient(printer)
+        await printer.setErrors([.paperFeedError])
+        #expect(await client.lastIdentity == nil)
+        let snapshot = try await client.status()
+        #expect(await client.lastIdentity != nil)
+        #expect(snapshot.hasAlert(.paperFeedError) == kiosk, "Meldungen: \(snapshot.alerts.map(\.kind))")
+        #expect((snapshot.state == .error) == kiosk)
+        #expect(snapshot.queryStatus?.errors.contains(.paperFeedError) == true)   // Rohbits bleiben
+    }
+
     @Test("Mehrere Fehler gleichzeitig und Warnungen")
     func combinedAlerts() async throws {
         let printer = try await KitTestSupport.makePrinter()

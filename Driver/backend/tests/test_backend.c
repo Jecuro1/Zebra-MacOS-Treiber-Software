@@ -361,6 +361,91 @@ static void test_format_quantity(void)
     lw_buf_free(&out);
 }
 
+/* ^PQ samt p,r,o und ^XB lesen bzw. ersetzen (Nachdruck, Wiederholung nach Neustart). */
+static void test_format_pq(void)
+{
+    lw_buf out;
+    lw_buf_init(&out);
+    lwb_pq pq;
+    const char *pause = "^XA^FDx^FS^PQ20,10,0,N\n^XZ\n";
+    lwb_format_pq((const uint8_t *)pause, strlen(pause), lwb_prefixes_standard(), &pq);
+    CHECK_INT(pq.quantity, 20);
+    CHECK_INT(pq.group, 10);
+    CHECK_INT(pq.replicates, 0);
+    CHECK(!pq.override);
+    CHECK(!pq.hold);
+    /* Nachdruck aus einem Pause-Format: nie pausieren. */
+    lwb_pq reprint = lwb_pq_for_reprint(&pq, 2);
+    CHECK(lwb_format_with_pq((const uint8_t *)pause, strlen(pause), lwb_prefixes_standard(), &reprint, &out));
+    CHECK_STR((const char *)out.data, "^XA^FDx^FS^PQ2\n^XZ\n");
+
+    /* Schnitt zurückgehalten (^XB): Nachdruck schneidet und gibt aus. */
+    const char *held = "^XA^FDx^FS^PQ3,3,0,Y\n^XB\n^XZ\n";
+    lwb_format_pq((const uint8_t *)held, strlen(held), lwb_prefixes_standard(), &pq);
+    CHECK_INT(pq.quantity, 3);
+    CHECK(pq.override);
+    CHECK(pq.hold);
+    reprint = lwb_pq_for_reprint(&pq, 1);
+    CHECK(lwb_format_with_pq((const uint8_t *)held, strlen(held), lwb_prefixes_standard(), &reprint, &out));
+    CHECK_STR((const char *)out.data, "^XA^FDx^FS^PQ1,1,0,Y\n^XZ\n");
+    const char *cut = "^XA^FDx^FS^PQ20,10,0,Y\n^XZ\n";
+    lwb_format_pq((const uint8_t *)cut, strlen(cut), lwb_prefixes_standard(), &pq);
+    reprint = lwb_pq_for_reprint(&pq, 4);
+    CHECK(lwb_format_with_pq((const uint8_t *)cut, strlen(cut), lwb_prefixes_standard(), &reprint, &out));
+    CHECK_STR((const char *)out.data, "^XA^FDx^FS^PQ4,4,0,Y\n^XZ\n");
+
+    /* Eigene Steuerzeichen, Format ohne ^PQ, fünf Parameter, Wiederholungen bleiben. */
+    const char *custom = "!XA!FDx!FS!PQ6;2;1;N;N!XZ";
+    lwb_format_pq((const uint8_t *)custom, strlen(custom), custom_prefixes('!', '#', ';'), &pq);
+    CHECK_INT(pq.quantity, 6);
+    CHECK_INT(pq.group, 2);
+    CHECK_INT(pq.replicates, 1);
+    reprint = lwb_pq_for_reprint(&pq, 3);
+    CHECK(lwb_format_with_pq((const uint8_t *)custom, strlen(custom), custom_prefixes('!', '#', ';'), &reprint, &out));
+    CHECK_STR((const char *)out.data, "!XA!FDx!FS!PQ3;0;1;N!XZ");
+    const char *bare = "^XA^FDx^FS^XZ\n";
+    lwb_format_pq((const uint8_t *)bare, strlen(bare), lwb_prefixes_standard(), &pq);
+    CHECK_INT(pq.quantity, 1);
+    CHECK_INT(pq.group, 0);
+    CHECK(lwb_format_with_pq((const uint8_t *)bare, strlen(bare), lwb_prefixes_standard(), &pq, &out));
+    CHECK_STR((const char *)out.data, "^XA^FDx^FS^PQ1\n^XZ\n");
+    const char *open = "^XA^FDx^FS^PQ2";
+    CHECK(!lwb_format_with_pq((const uint8_t *)open, strlen(open), lwb_prefixes_standard(), &pq, &out));
+
+    /* Neustart: Rest auf einer Grenze unverändert, sonst bis zur Grenze + Rest mit p. */
+    lwb_pq pieces[2];
+    lwb_pq group = { 20, 10, 0, false, false };
+    CHECK_INT(lwb_pq_for_resend(&group, 10, pieces), 1);
+    CHECK_INT(pieces[0].quantity, 10);
+    CHECK_INT(pieces[0].group, 10);
+    CHECK_INT(lwb_pq_for_resend(&group, 14, pieces), 2);   /* 6 fertig: 4 bis zur Pause, dann 10 */
+    CHECK_INT(pieces[0].quantity, 4);
+    CHECK_INT(pieces[0].group, 4);
+    CHECK_INT(pieces[1].quantity, 10);
+    CHECK_INT(pieces[1].group, 10);
+    CHECK_INT(lwb_pq_for_resend(&group, 3, pieces), 1);    /* 17 fertig: 3 bis zur letzten Pause */
+    CHECK_INT(pieces[0].quantity, 3);
+    CHECK_INT(pieces[0].group, 3);
+    CHECK_INT(lwb_pq_for_resend(&group, 20, pieces), 1);
+    CHECK_INT(pieces[0].quantity, 20);
+    lwb_pq plain = { 5, 0, 0, false, false };
+    CHECK_INT(lwb_pq_for_resend(&plain, 2, pieces), 1);
+    CHECK_INT(pieces[0].quantity, 2);
+    CHECK_INT(pieces[0].group, 0);
+    lwb_pq cut_held = { 3, 3, 0, true, true };
+    CHECK_INT(lwb_pq_for_resend(&cut_held, 2, pieces), 1);
+    CHECK_INT(pieces[0].quantity, 2);
+    CHECK(pieces[0].hold);
+    lwb_pq cut_group = { 20, 10, 0, true, true };
+    CHECK_INT(lwb_pq_for_resend(&cut_group, 12, pieces), 2);
+    CHECK(!pieces[0].hold);   /* erster Teil endet an einer Grenze: schneiden */
+    CHECK(pieces[0].override);
+    CHECK(pieces[1].hold);
+    CHECK(lwb_format_with_pq((const uint8_t *)held, strlen(held), lwb_prefixes_standard(), &pieces[0], &out));
+    CHECK_STR((const char *)out.data, "^XA^FDx^FS^PQ2,2,0,Y\n^XZ\n");
+    lw_buf_free(&out);
+}
+
 /* --- ~HS --------------------------------------------------------------------------------- */
 
 static const char HS_IDLE[] =
@@ -535,6 +620,7 @@ static const test_case TESTS[] = {
     { "download_detection", test_download_detection },
     { "format_analyze", test_format_analyze },
     { "format_quantity", test_format_quantity },
+    { "format_pq", test_format_pq },
     { "host_status", test_host_status },
     { "host_status_noise", test_host_status_noise },
     { "directory", test_directory },

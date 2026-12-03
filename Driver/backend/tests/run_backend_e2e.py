@@ -540,6 +540,65 @@ def test_programmed_pause_per_label_formats(ctx: Context) -> None:
         printer.close()
 
 
+def test_programmed_pause_reprint(ctx: Context) -> None:
+    """Papier leer bei Etikett 14 in ^PQ20,10,0,N mit Nachdruck 2: Der Nachdruck (^PQ2, ohne p) pausiert
+    nicht – Pausen bleiben nach Etikett 10 und 20 (früher ^PQ2,10,0,N: zusätzliche Pause nach 22)."""
+    printer = FakeZebra(print_time=0.01, faults=[Fault(after_labels=13, kind="paper", clear_after=0.3)])
+    try:
+        operator = press_pause_when_paused(printer, presses=4, delay=0.2, timeout=15)
+        run = ctx.run(printer, pause_job([("A", 20, ",10,0,N"), ("B", 5, "")]), reprint=2)
+        operator.join(5)
+        assert_ok(run)
+        counts = collections.Counter(printer.printed)
+        check(counts == collections.Counter({"A": 22, "B": 5}), f"gedruckt {dict(counts)}, erwartet A 22 (2 nachgedruckt), B 5")
+        check(printer.programmed_pauses == [10, 20], f"Pausen nach {printer.programmed_pauses}, erwartet [10, 20]")
+        check(printer.button_presses == 2, f"{printer.button_presses} Tastendrücke statt 2")
+        printing = [f for f in printer.formats_received if "^FD" in f]
+        check(len(printing) == 3 and "^PQ2\n" in printing[1] and "^PQ2," not in printing[1],
+              f"Nachdruck nicht als ^PQ2 gesendet: {[f[-30:] for f in printing]}")
+    finally:
+        printer.close()
+
+
+def test_programmed_pause_power_cycle(ctx: Context) -> None:
+    """Neustart nach 6 Etiketten in ^PQ20,10,0,N: Der Rest (14) geht als ^PQ4,4,0,N + ^PQ10,10,0,N
+    an den Drucker – die Pausen bleiben nach Etikett 10 und 20 (früher ^PQ14,10,0,N: Pause nach 16)."""
+    printer = FakeZebra(print_time=0.01, faults=[Fault(after_labels=6, kind="paper", clear_after=0.3,
+                                                         power_cycle=True)])
+    try:
+        operator = press_pause_when_paused(printer, presses=4, delay=0.2, timeout=15)
+        job = [("A", 20, ",10,0,N"), ("B", 5, "")]
+        run = ctx.run(printer, pause_job(job), reprint=0)
+        operator.join(5)
+        assert_ok(run)
+        assert_exactly_once(printer, [(name, quantity) for name, quantity, _ in job])
+        check(printer.power_cycles == 1, "kein Neustart simuliert")
+        check(printer.programmed_pauses == [10, 20], f"Pausen nach {printer.programmed_pauses}, erwartet [10, 20]")
+        printing = [f for f in printer.formats_received if "^FD" in f]
+        quantities = [re.search(r"\^PQ([0-9,YN]*)", f).group(1) for f in printing]
+        check(quantities == ["20,10,0,N", "4,4,0,N", "10,10,0,N", "5"], f"Formate {quantities}")
+    finally:
+        printer.close()
+
+
+def test_cut_held_reprint(ctx: Context) -> None:
+    """Nachdruck aus einem Format ^PQ3,3,0,Y + ^XB (Schnitt zurückgehalten): ^PQk,k,0,Y ohne ^XB – der
+    nachgedruckte Streifen wird geschnitten und ausgegeben, statt bis zum nächsten Auftrag im Drucker
+    zu bleiben."""
+    printer = FakeZebra(print_time=0.01, faults=[Fault(after_labels=2, kind="paper", clear_after=0.3)])
+    try:
+        run = ctx.run(printer, pause_job([("A", 3, ",3,0,Y\n^XB"), ("B", 2, ",2,0,Y")]), reprint=2)
+        assert_ok(run)
+        printing = [f for f in printer.formats_received if "^FD" in f]
+        check(len(printing) == 3, f"{len(printing)} druckende Formate statt 3")
+        if len(printing) == 3:
+            check("^PQ2,2,0,Y" in printing[1] and "^XB" not in printing[1],
+                  f"Nachdruck nicht als ^PQ2,2,0,Y ohne ^XB gesendet: {printing[1][-40:]!r}")
+            check("^XB" in printing[0], "^XB im ursprünglichen Format verloren")
+    finally:
+        printer.close()
+
+
 def test_direct_thermal_ignores_ribbon_flag(ctx: Context) -> None:
     """Thermo-Direkt: ein gemeldetes „Farbband leer“ hält den Auftrag nicht an."""
     printer = FakeZebra(print_time=0.01, thermal_transfer=False)
@@ -1018,6 +1077,9 @@ TESTS: List[Tuple[str, Callable[[Context], None], bool]] = [
     ("pause", fault_case("pause", "other-warning", "Drucker pausiert"), False),
     ("programmed_pause_every_10", test_programmed_pause, True),
     ("programmed_pause_per_label_formats", test_programmed_pause_per_label_formats, False),
+    ("programmed_pause_reprint", test_programmed_pause_reprint, True),
+    ("programmed_pause_power_cycle", test_programmed_pause_power_cycle, True),
+    ("cut_held_reprint", test_cut_held_reprint, False),
     ("quantity_batches", test_quantity_batches, False),
     ("power_cycle", test_power_cycle, True),
     ("cancel", test_cancel, True),

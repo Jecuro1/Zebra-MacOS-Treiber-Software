@@ -107,8 +107,9 @@ struct RTCClock {
 /// (ARCHITECTURE.md §8, gleich in `lw_zpl_groups` im C-Filter und `zpl_groups` in der Referenz).
 ///
 /// Zebra pausiert (`^PQq,p,0,N`) bzw. schneidet (`^PQq,p,0,Y`) nach jeder Gruppe von p Etiketten
-/// **und am Ende der Menge eines Formats**. Mit einem Format je Seite hieße `^PQ1,10,0,N` deshalb
-/// „Pause nach jedem Etikett“ (Meldung ZD421). Stattdessen wird ein Etikett mit Menge q, vor dem
+/// (ZPL-Handbuch) und – beobachtet, nicht dokumentiert – auch am Ende der Menge eines Formats: Ein
+/// ZD421 mit `^PQ1,10,0,N` je Seite pausierte nach jedem Etikett (Meldung eines Anwenders). Stattdessen
+/// wird ein Etikett mit Menge q, vor dem
 /// im Auftrag schon `printed` Etiketten liegen, in höchstens drei Formate geteilt – bis zur nächsten
 /// Grenze, volle Gruppen, Rest – und nur ein Format, das an einer Grenze (Vielfaches von N) endet,
 /// pausiert bzw. schneidet:

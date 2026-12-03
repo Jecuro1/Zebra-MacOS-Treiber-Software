@@ -11,8 +11,10 @@ Ein TCP-Server (Rohdatenport) mit dem Verhalten, auf das sich das Backend verlä
 * Nicht druckende Formate (Einstellungen wie ``^JZY``, ``^HW``, ``^ID``) bearbeitet er erst nach
   ``process_delay`` Sekunden und nur, solange kein Fehler und keine Pause vorliegt; bis dahin zählen
   sie als „Formate im Empfangspuffer“.
-* ``^PQq,p,r,o`` mit ``p`` > 0 und ``o`` ≠ ``Y`` (ZPL-Handbuch, ^PQ): Der Drucker pausiert nach je ``p``
-  Etiketten des Formats und am Ende seiner Menge (gewollte Pause, „Pausieren alle N“) – bis zur
+* ``^PQq,p,r,o`` mit ``p`` > 0 und ``o`` ≠ ``Y``: Der Drucker pausiert nach je ``p`` Etiketten des
+  Formats (ZPL-Handbuch, ^PQ) und am Ende seiner Menge (nicht dokumentiert, beobachtet am ZD421:
+  ``^PQ1,10,0,N`` je Etikett pausierte nach jedem Etikett; ARCHITECTURE.md §8) – gewollte Pause,
+  „Pausieren alle N“ – bis zur
   Pause-Taste (``press_pause_button``) oder ``~PS``. ``programmed_pauses`` zählt mit (Zahl der bis dahin
   gedruckten Etiketten).
 * ``~JA`` löscht Empfangspuffer (auch noch nicht bearbeitete Formate davor) und laufenden Auftrag.
@@ -427,7 +429,8 @@ class FakeZebra:
                 if batch.remaining <= 0:
                     self.batch = None
                 if batch.pause_every > 0 and (batch.done % batch.pause_every == 0 or batch.remaining <= 0):
-                    # ^PQ…,p,0,N: gewollte Pause nach je p Etiketten und am Ende der Formatmenge.
+                    # ^PQ…,p,0,N: gewollte Pause nach je p Etiketten (Handbuch) und am Ende der
+                    # Formatmenge (beobachtet am ZD421, nicht dokumentiert).
                     self.paused = True
                     self.programmed_pauses.append(len(self.printed))
                 # Rolle endet genau nach diesem Etikett: Fehler im selben Schritt (~HS sieht nie

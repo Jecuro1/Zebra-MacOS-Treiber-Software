@@ -6,7 +6,8 @@ import Testing
 /// Pausieren/Schneiden alle N Etiketten, gezählt über den ganzen Auftrag (ARCHITECTURE.md §8).
 ///
 /// Regression (ZD421, „Pausieren: Nach Etiketten – 10“): Jede Seite war ein eigenes Format mit
-/// `^PQ1,10,0,N`; Zebra pausiert aber auch am Ende der Menge eines Formats – der Drucker hielt nach
+/// `^PQ1,10,0,N`; Zebra pausiert aber (beobachtet, nicht dokumentiert) auch am Ende der Menge eines
+/// Formats – der Drucker hielt nach
 /// jedem Etikett an. Erwartet wird: 10 drucken, Pause, Taste, die nächsten 10 …
 @Suite("JobEncoder – Pausieren/Schneiden alle N")
 struct JobEncoderGroupTests {

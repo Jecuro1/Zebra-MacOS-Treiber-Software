@@ -112,7 +112,7 @@ extension VirtualPrinter {
     }
 
     func hostQuery() -> HostQueryStatus {
-        var errors: PrinterErrorFlags = []
+        var errors = simulatedErrors
         if mediaOut { errors.insert(.mediaOut) }
         if ribbonOut && isThermalTransfer { errors.insert(.ribbonOut) }
         if headOpen { errors.insert(.headOpen) }

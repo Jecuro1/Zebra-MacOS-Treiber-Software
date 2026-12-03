@@ -186,8 +186,9 @@ extension PacedJobPlan {
         let plan = split(data, characters: characters)
         guard let last = plan.segments.last else { return nil }
         let leading = plan.prologue + plan.segments.dropLast().reduce(Data()) { $0 + $1.data }
-        let range = last.quantityRange.map { ($0.lowerBound + leading.count)..<($0.upperBound + leading.count) }
-        return Segment(data: leading + last.data + plan.epilogue, quantity: last.quantity, quantityRange: range)
+        var segment = last.shiftingRanges { _ in leading.count }
+        segment.data = leading + last.data + plan.epilogue
+        return segment
     }
 }
 

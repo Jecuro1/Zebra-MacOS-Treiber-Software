@@ -197,6 +197,56 @@ struct PacedJobPlanTests {
         #expect(String(decoding: rest.withQuantity(100).data, as: UTF8.self) == "^XA^FDA^FS^PQ100,0,0,N^XZ")
     }
 
+    /// „Pausieren/Schneiden alle N“ (ARCHITECTURE.md §8): Ein Nachdruck aus `^PQ20,10,0,N` darf nicht
+    /// `^PQ2,10,0,N` sein (der Drucker pausierte danach), einer aus einem zurückgehaltenen Schnittformat
+    /// nicht `^PQ1,3,0,Y` + `^XB` (der Streifen bliebe im Drucker). Nach einem Neustart bleiben die
+    /// Pausen an ihrer Stelle im Auftrag.
+    @Test("Pause/Schnitt alle N: Nachdruck ohne Pause bzw. geschnitten, Wiederholung an der Grenze geteilt")
+    func groupedQuantity() throws {
+        let job = "~SD15\n^XA\n^FO0,0^FDA^FS\n^PQ20,10,0,N\n^XZ\n^XA\n^FO0,0^FDB^FS\n^PQ3,3,0,Y\n^XB\n^XZ\n"
+            + "^XA^ST01,02,2026,10,00,00,M^XZ\n^XA\n^FO0,0^FDC^FS\n^PQ20,10,0,Y\n^XZ\n"
+        let plan = PacedJobPlan.split(Data(job.utf8))
+        // Zeilenenden zwischen den Formaten gehören zum folgenden Segment – ohne sie vergleichen.
+        func flat(_ data: Data) -> String { String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\n", with: "") }
+        func text(_ segments: [PacedJobPlan.Segment]) -> [String] { segments.map { flat($0.data) } }
+        #expect(plan.segments.map(\.quantity) == [20, 3, 20])
+        #expect(plan.segments.map { $0.quantityCommand?.group } == [10, 3, 10])
+        #expect(plan.segments.map { $0.quantityCommand?.overridePause } == [false, true, true])
+        #expect(plan.segments.map { $0.holdRange != nil } == [false, true, false])
+
+        // Nachdruck: Pause-Format → ^PQk, Schnittformate → ^PQk,k,0,Y ohne ^XB.
+        #expect(text(plan.reprintSegments(forLabels: [13, 14])) == ["^XA^FO0,0^FDA^FS^PQ2^XZ"])
+        #expect(text(plan.reprintSegments(forLabels: [21])) == ["^XA^FO0,0^FDB^FS^PQ1,1,0,Y^XZ"])
+        #expect(text(plan.reprintSegments(forLabels: [30, 31])) == ["^XA^FO0,0^FDC^FS^PQ2,2,0,Y^XZ"])
+        #expect(flat(try #require(plan.labelData(22)))
+                == "~SD15^XA^FO0,0^FDB^FS^PQ1,1,0,Y^XZ")
+        #expect(flat(try #require(plan.labelData(1))) == "~SD15^XA^FO0,0^FDA^FS^PQ1^XZ")
+        // Bereiche bleiben nach withQuantity/withoutClockFormats gültig.
+        #expect(text([plan.segments[1].withQuantity(2).forReprint(quantity: 1)]) == ["^XA^FO0,0^FDB^FS^PQ1,1,0,Y^XZ"])
+
+        // Wiederholung nach Neustart: 6 von 20 fertig → 4 bis zur Pause nach 10, dann 10.
+        let pause = plan.segments[0]
+        #expect(text(pause.forResend(remaining: 14)) == ["^XA^FO0,0^FDA^FS^PQ4,4,0,N^XZ",
+                                                         "^XA^FO0,0^FDA^FS^PQ10,10,0,N^XZ"])
+        #expect(text(pause.forResend(remaining: 10)) == ["^XA^FO0,0^FDA^FS^PQ10,10,0,N^XZ"])
+        #expect(text(pause.forResend(remaining: 3)) == ["^XA^FO0,0^FDA^FS^PQ3,3,0,N^XZ"])
+        #expect(pause.forResend(remaining: 20) == [pause])
+        #expect(text(plan.segments[1].forResend(remaining: 2)) == ["^XA^FO0,0^FDB^FS^PQ2,2,0,Y^XB^XZ"])
+        let cut = plan.segments[2]
+        let pieces = cut.forResend(remaining: 12)
+        #expect(pieces.map(\.quantity) == [2, 10])
+        #expect(flat(pieces[0].data).hasSuffix("^FDC^FS^PQ2,2,0,Y^XZ"))
+        #expect(flat(pieces[1].data).hasSuffix("^FDC^FS^PQ10,10,0,Y^XZ"))
+        #expect(text([pieces[1].withoutClockFormats(characters: plan.characters).forReprint(quantity: 1)])
+                == ["^XA^FO0,0^FDC^FS^PQ1,1,0,Y^XZ"])
+
+        // Eigene Steuerzeichen, Wiederholungen (r) bleiben.
+        let chars = ControlCharacters(formatPrefix: 0x21, controlPrefix: 0x23, delimiter: 0x3B)
+        let custom = try #require(PacedJobPlan.split(Data("!XA!FDx!FS!PQ6;2;1;N!XZ".utf8), characters: chars).segments.first)
+        #expect(String(decoding: custom.forReprint(quantity: 3).data, as: UTF8.self) == "!XA!FDx!FS!PQ3;0;1;N!XZ")
+        #expect(text(custom.forResend(remaining: 3)) == ["!XA!FDx!FS!PQ1;1;1;N!XZ", "!XA!FDx!FS!PQ2;2;1;N!XZ"])
+    }
+
     @Test("JobEncoder-Auftrag: ein Segment je Etikett, auch mit eigenen Steuerzeichen")
     func jobEncoderOutput() throws {
         let images = [KitTestSupport.gradientImage(width: 64, height: 40), KitTestSupport.gradientImage(width: 64, height: 40)]
@@ -526,6 +576,41 @@ struct PacedJobSenderTests {
         #expect(await printer.reprintsAfterError, "^JZY nach dem Neustart nicht erneut gesetzt")
     }
 
+    @Test("Neustart mitten in ^PQ20,10,0,N: Rest bis zur Pausengrenze, dann mit p = 10 (Pause bleibt nach 10)")
+    func restartInsidePauseGroup() async throws {
+        let printer = try await KitTestSupport.makePrinter()
+        await printer.setPrintTime(.milliseconds(40))
+        await printer.setReprintAfterError(false)
+        let flaky = FlakyConnection(printer: printer)
+        let client = await KitTestSupport.makeClient(flaky)
+        let log = EventLog()
+        let data = Data("~SD15\n^XA\n^FO10,10^A0N,30,30^FDP1^FS\n^PQ20,10,0,N\n^XZ\n".utf8)
+        let job = Task {
+            try await PacedJobSender(client: client, options: Paced.options).send(data, onEvent: log.append)
+        }
+        #expect(await Paced.waitUntil { await printer.printLog.count >= 6 })
+        try await Task.sleep(for: .milliseconds(15))
+        await flaky.breakConnection()
+        await printer.restartDevice()
+        _ = try await job.value
+        #expect(await printer.printLog == Array(repeating: "P1", count: 20))
+        let remaining = try #require(log.events.compactMap { event -> Int? in
+            if case .resending(let labels) = event { return labels } else { return nil }
+        }.first)
+        let done = 20 - remaining
+        let received = String(decoding: await printer.receivedData, as: UTF8.self)
+        if done % 10 == 0 {
+            #expect(received.contains("^PQ\(remaining),10,0,N"))
+        } else {
+            let first = min(remaining, 10 - done % 10)
+            #expect(received.contains("^PQ\(first),\(first),0,N"), "erster Teil bis zur Grenze fehlt (\(remaining) übrig)")
+            if remaining > first {
+                #expect(received.contains("^PQ\(remaining - first),10,0,N"), "Rest mit p = 10 fehlt")
+            }
+            #expect(!received.contains("^PQ\(remaining),10,0,N"), "Rest ungeteilt gesendet – Pause verschoben")
+        }
+    }
+
     @Test("Drucker ohne ^HW-Antwort: nach einem Abbruch nichts wiederholen, sondern melden")
     func markerUnsupported() async throws {
         let printer = try await KitTestSupport.makePrinter()
@@ -788,6 +873,20 @@ struct PacedJobReprintTests {
                 + ["L1", "L2", "L2"])
         let received = String(decoding: await printer.receivedData, as: UTF8.self)
         #expect(received.contains("^FDL2^FS\n^PQ2\n^XZ"))
+    }
+
+    @Test("Papier leer in ^PQ20,10,0,N, 2 nachdrucken: Nachdruck als ^PQ2 (keine zusätzliche Pause)")
+    func reprintInsidePauseGroup() async throws {
+        let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(5))
+        await printer.scheduleFault(.mediaOut, afterLabels: 13, clearAfter: .milliseconds(120))
+        let data = Data("~SD15\n^XA\n^FO10,10^A0N,30,30^FDA^FS\n^PQ20,10,0,N\n^XZ\n^XA\n^FO10,10^A0N,30,30^FDB^FS\n^PQ5\n^XZ\n".utf8)
+        let result = try await PacedJobSender(client: client, options: options(reprint: 2))
+            .send(data, onEvent: { _ in })
+        #expect(result.printed == 25)
+        #expect(result.reprinted == 2)
+        let received = String(decoding: await printer.receivedData, as: UTF8.self)
+        #expect(received.contains("^FDA^FS\n^PQ2\n^XZ"))
+        #expect(!received.contains("^PQ2,10,0,N"))
     }
 
     @Test("Abbruch während „Papier leer“: kein Nachdruck")

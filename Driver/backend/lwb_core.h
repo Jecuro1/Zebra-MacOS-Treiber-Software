@@ -9,7 +9,10 @@
  *     (eigene Zeichen „Intern“, Wechsel per ^CC/~CC, ^CT/~CT, ^CD/~CD im Datenstrom) und ohne
  *     Fehltreffer in Binärdaten von ^GFB;
  *   - lwb_format_analyze erkennt, ob ein Format druckt und wie viele Etiketten (^PQ);
- *   - lwb_format_with_quantity setzt die Menge eines Formats neu (Wiederholung nach Neustart);
+ *   - lwb_format_with_quantity setzt die Menge eines Formats neu; lwb_format_pq/lwb_format_with_pq
+ *     lesen bzw. ersetzen alle ^PQ-Parameter (und ^XB) – für Nachdrucke (lwb_pq_for_reprint: ohne
+ *     Pause) und die Wiederholung nach einem Neustart (lwb_pq_for_resend: Pausen/Schnitte bleiben
+ *     an ihrer Stelle im Auftrag);
  *   - lwb_parse_host_status liest die Antwort auf ~HS (drei STX…ETX-Zeilen, wie
  *     LabelWerkStatus.HostStatusParser) aus einem Empfangspuffer, auch zwischen fremden Antworten;
  *   - lwb_parse_uri zerlegt labelwerk://host[:port][/][?optionen].
@@ -83,6 +86,46 @@ void lwb_format_analyze(const uint8_t *data, size_t len, lwb_prefixes prefixes, 
  */
 bool lwb_format_with_quantity(const uint8_t *data, size_t len, lwb_prefixes prefixes, long quantity,
                               lw_buf *out);
+
+/**
+ * ^PQq,p,r,o eines Formats samt ^XB. Mit p > 0 pausiert der Drucker (o = N) bzw. schneidet ohne
+ * Pause (o = Y, Schneidemodus) nach je p Etiketten und – beobachtet am ZD421, nicht dokumentiert –
+ * am Ende der Menge q. ^XB unterdrückt im Schneidemodus Schnitt und Rückzug am Formatende
+ * (ARCHITECTURE.md §8 „Pausieren/Schneiden alle N“).
+ */
+typedef struct lwb_pq {
+    long quantity;      /* q, mindestens 1 */
+    long group;         /* p, 0 = ohne Pause/Schnitt */
+    long replicates;    /* r */
+    bool override;      /* o = Y */
+    bool hold;          /* ^XB im Format */
+} lwb_pq;
+
+/** Liest ^PQ und ^XB eines Formats (ohne ^PQ: Menge 1, sonst alles 0). */
+void lwb_format_pq(const uint8_t *data, size_t len, lwb_prefixes prefixes, lwb_pq *pq);
+
+/**
+ * Schreibt das Format mit den ^PQ-Werten `pq` nach `out`: ersetzt die ganze Parameterliste des
+ * ersten ^PQ (bzw. fügt ^PQ vor ^XZ ein) als `^PQq` (p, r = 0, o = N) oder `^PQq,p,r,o`; ohne
+ * `pq->hold` entfällt ein ^XB des Formats (samt Zeilenende), mit bleibt es (wird nicht ergänzt).
+ * Liefert false bei Speicherfehler oder wenn das Format kein ^XZ hat.
+ */
+bool lwb_format_with_pq(const uint8_t *data, size_t len, lwb_prefixes prefixes, const lwb_pq *pq, lw_buf *out);
+
+/**
+ * ^PQ für einen Nachdruck von `quantity` Etiketten aus einem Format mit `format`: Ein Nachdruck
+ * pausiert nie (Pause bzw. ohne p: `^PQk`) und wird im Schneidemodus geschnitten und ausgegeben
+ * (o = Y mit p > 0: `^PQk,k,0,Y` ohne ^XB).
+ */
+lwb_pq lwb_pq_for_reprint(const lwb_pq *format, long quantity);
+
+/**
+ * Restliche `remaining` Etiketten eines Formats `format` nach einem Neustart des Druckers erneut
+ * senden, ohne die Pausen bzw. Schnitte zu verschieben: Liegt der Stand (q − remaining) nicht auf
+ * einer Grenze von p, zuerst bis zur nächsten Grenze (`^PQx,x,0,o`, ohne ^XB), dann der Rest mit dem
+ * ursprünglichen p (und ^XB). Liefert die Zahl der Formate (1 oder 2) in `pieces`.
+ */
+size_t lwb_pq_for_resend(const lwb_pq *format, long remaining, lwb_pq pieces[2]);
 
 /** Felder der ~HS-Antwort, die das Backend braucht. */
 typedef struct lwb_host_status {
