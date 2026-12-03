@@ -12,10 +12,6 @@
 //   LabelWerkTransport  – Verbindungen (TCP, USB, Bluetooth, BLE, CUPS) & Discovery
 //   LabelWerkKit        – High-Level PrinterClient, Umbrella-Modul
 //   lwctl               – Kommandozeilen-Werkzeug (macOS & Linux)
-//   LabelWerkCloud      – Universal-Print-Brücke: IPP INFRA, Anmeldung, Registrierung, Dienst
-//   LabelWerkCloudMock  – Nachgebildeter Universal-Print-Dienst für Tests (kein Produktcode)
-//   labelwerk-up        – Universal-Print-Brücke als Kommandozeilenwerkzeug und LaunchDaemon
-//   labelwerk-up-mock   – Startet den nachgebildeten Dienst auf 127.0.0.1 (Tests, CI)
 //   LabelWerkApp        – SwiftUI-App (nur macOS)
 
 import PackageDescription
@@ -27,7 +23,6 @@ let strictLibrary: [SwiftSetting] = [
 var products: [Product] = [
     .library(name: "LabelWerkKit", targets: ["LabelWerkKit"]),
     .executable(name: "lwctl", targets: ["lwctl"]),
-    .executable(name: "labelwerk-up", targets: ["labelwerk-up"]),
 ]
 
 var targets: [Target] = [
@@ -78,26 +73,6 @@ var targets: [Target] = [
         dependencies: ["LabelWerkKit"],
         swiftSettings: strictLibrary
     ),
-    .target(
-        name: "LabelWerkCloud",
-        dependencies: ["LabelWerkKit"],
-        swiftSettings: strictLibrary
-    ),
-    .target(
-        name: "LabelWerkCloudMock",
-        dependencies: ["LabelWerkCloud"],
-        swiftSettings: strictLibrary
-    ),
-    .executableTarget(
-        name: "labelwerk-up",
-        dependencies: ["LabelWerkCloud"],
-        swiftSettings: strictLibrary
-    ),
-    .executableTarget(
-        name: "labelwerk-up-mock",
-        dependencies: ["LabelWerkCloudMock"],
-        swiftSettings: strictLibrary
-    ),
 
     // MARK: Tests
     .testTarget(name: "LabelWerkCoreTests", dependencies: ["LabelWerkCore"]),
@@ -107,7 +82,6 @@ var targets: [Target] = [
     .testTarget(name: "LabelWerkStatusTests", dependencies: ["LabelWerkStatus"]),
     .testTarget(name: "LabelWerkTransportTests", dependencies: ["LabelWerkTransport"]),
     .testTarget(name: "LabelWerkKitTests", dependencies: ["LabelWerkKit"]),
-    .testTarget(name: "LabelWerkCloudTests", dependencies: ["LabelWerkCloud", "LabelWerkCloudMock"]),
 ]
 
 #if os(macOS)
@@ -117,8 +91,7 @@ products.append(.executable(name: "LabelWerk", targets: ["LabelWerkApp"]))
 targets.append(
     .executableTarget(
         name: "LabelWerkApp",
-        // LabelWerkCloud nur für Status- und Steuertypen der Universal-Print-Brücke.
-        dependencies: ["LabelWerkKit", "LabelWerkCloud"],
+        dependencies: ["LabelWerkKit"],
         path: "Sources/LabelWerkApp",
         swiftSettings: [.swiftLanguageMode(.v5)]
     )
