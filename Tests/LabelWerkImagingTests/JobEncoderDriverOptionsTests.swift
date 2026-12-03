@@ -80,7 +80,7 @@ struct JobEncoderDriverOptionsTests {
 
     // MARK: - Etikett
 
-    @Test("ZPL: Etikett mit Befehlen je Etikett, ^MM, ^MNM-Versatz, Pause vor Schnitt, ^JUS nur beim ersten")
+    @Test("ZPL: Etikett mit Befehlen je Etikett, ^MM, ^MNM-Versatz, Pause vor Schnitt (2 < 4: keine), ^JUS nur beim ersten")
     func labelBody() throws {
         let settings = PrintSettings(speed: 3, mediaType: .directThermal, tracking: .blackMark, printMode: .cutter,
                                      labelTop: 5, labelLeft: -7, compression: .hex, cutEvery: 2, saveToPrinter: true,
@@ -102,7 +102,7 @@ struct JobEncoderDriverOptionsTests {
         ^PON
         ^PMN
         ^FO0,0^GFA,6,6,2,C0000040FFC0^FS
-        ^PQ1,4,0,N
+        ^PQ1
         ^JUS
         ^FXb
         ^FXc
@@ -121,7 +121,7 @@ struct JobEncoderDriverOptionsTests {
         ^PON
         ^PMN
         ^FO0,0^GFA,2,2,1,FF81^FS
-        ^PQ1,4,0,N
+        ^PQ1
         ^FXb
         ^FXc
         ^XZ
@@ -130,7 +130,9 @@ struct JobEncoderDriverOptionsTests {
     }
 
     @Test("^PQ: Pause hat Vorrang vor Schneiden", arguments: [
-        (0, 0, "^PQ3"), (0, 5, "^PQ3,5,0,Y"), (7, 0, "^PQ3,7,0,N"), (7, 5, "^PQ3,7,0,N"), (9999, 9999, "^PQ3,9999,0,N"),
+        // Gezählt wird über den Auftrag (3 Etiketten): Pause nie nach dem letzten, Schnitt immer danach.
+        (0, 0, "^PQ3"), (0, 5, "^PQ3,3,0,Y"), (0, 3, "^PQ3,3,0,Y"), (7, 0, "^PQ3"), (7, 5, "^PQ3"), (3, 0, "^PQ3"),
+        (9999, 9999, "^PQ3"),
     ])
     func pauseQuantity(pause: Int, cut: Int, expected: String) throws {
         let data = try Self.encoder(PrintSettings(compression: .hex, cutEvery: cut, pauseEvery: pause))

@@ -472,6 +472,16 @@ class Runner:
         pattern = re.escape(f) + b"GFA" + re.escape(d) + n + re.escape(d) + n + re.escape(d) + n + re.escape(d) \
             + rb"(.*?)" + re.escape(f) + b"FS"
         fields = re.findall(pattern, output, re.S)
+        # Pausieren/Schneiden alle N: ein Etikett kann auf mehrere Formate (je mit Grafik) verteilt sein.
+        s = ctx.settings
+        every = s.pause_every if s.pause_every > 0 else s.cut_every
+        if every > 0:
+            formats, printed = [], 0
+            for k, (index, qty) in enumerate(seq):
+                groups = ref.zpl_groups(printed, qty, every, s.pause_every > 0, last=k == len(seq) - 1)
+                formats += [(index, qty)] * len(groups)
+                printed += qty
+            seq = formats
         self.check(len(fields) == len(seq), "Anzahl Grafikfelder %d, erwartet %d" % (len(fields), len(seq)), errors)
         for (total, total2, bpr, data), (index, _) in zip(fields, seq):
             bm = pages[index][1]
@@ -811,6 +821,24 @@ def windows_cases() -> List[Case]:
     add(Case("pause-vor-schneiden", [P_ODD], {"lwPauseEvery": "4", "lwCutEvery": "2"}, copies=8))
     add(Case("pause-null-schneiden", [P_ODD], {"lwPauseEvery": "0", "lwCutEvery": "2"}, copies=8))
     add(Case("pause-EPL-ignoriert", [P_ODD], {"lwLanguage": "EPL", "lwPauseEvery": "3"}, copies=2))
+    # Pausieren/Schneiden alle N zählen über den ganzen Auftrag (Meldung ZD421: Pause nach jedem Etikett)
+    three = [P_TEXT, P_GRAD, P_ODD]
+    add(Case("pause-10-25-kopien", [P_ODD], {"lwPauseEvery": "10"}, copies=25, quick=True,
+             expect=expect_tails(["^PQ20,10,0,N", "^PQ5"])))
+    add(Case("pause-10-kopien-ueber-grenze", three, {"lwPauseEvery": "10", "collate": "false"}, copies=4,
+             expect=expect_tails(["^PQ4", "^PQ4", "^PQ2,2,0,N", "^PQ2"])))
+    add(Case("pause-10-sortiert-12", three, {"lwPauseEvery": "10", "collate": "true"}, copies=4,
+             expect=expect_tails(["^PQ1"] * 9 + ["^PQ1,1,0,N", "^PQ1", "^PQ1"])))
+    add(Case("pause-3-genau-am-ende", three, {"lwPauseEvery": "3", "collate": "true"}, copies=2,
+             expect=expect_tails(["^PQ1", "^PQ1", "^PQ1,1,0,N", "^PQ1", "^PQ1", "^PQ1"])))
+    add(Case("pause-1-jedes", [P_ODD, P_SMALL], {"lwPauseEvery": "1", "collate": "true"}, copies=1,
+             expect=expect_tails(["^PQ1,1,0,N", "^PQ1"])))
+    add(Case("pause-groesser-als-auftrag", [P_ODD], {"lwPauseEvery": "50"}, copies=3,
+             expect=expect_tails(["^PQ3"])))
+    add(Case("schnitt-10-25-kopien", [P_ODD], {"lwCutEvery": "10"}, copies=25,
+             expect=expect_tails(["^PQ20,10,0,Y", "^PQ5,5,0,Y"])))
+    add(Case("schnitt-2-ueber-seiten", three, {"lwCutEvery": "2", "collate": "true"}, copies=1,
+             expect=expect_tails(["^PQ1,1,0,Y ^XB", "^PQ1,1,0,Y", "^PQ1,1,0,Y"])))
 
     # Steuerzeichen („Intern“ = Zeichen des Druckers)
     every = {"lwDarkness": "12", "lwTearOff": "-10", "lwBackfeed": "After", "lwCalibrate": "True",
@@ -902,6 +930,27 @@ def unfitted(ctx: Context) -> bytes:
     return ref.encode_job_from_luminance(Runner.images(ctx), ctx.settings, resolution_dpi=res,
                                          max_width=ctx.max_width, gap_dots=ctx.gap, copies=ctx.copies,
                                          collate=ctx.collate, now=ctx.now, time_step=ctx.time_step)
+
+
+def format_tails(data: bytes) -> List[str]:
+    """Formatschlüsse eines ZPL-Auftrags: je Format ``^PQ…`` (mit ``^XB``, falls vorhanden)."""
+    return [(pq + b" ^XB" if xb else pq).decode("ascii") for pq, xb in re.findall(rb"(\^PQ[^\n]*)\n(\^XB\n)?", data)]
+
+
+def expect_tails(tails: List[str]) -> Callable[[Context], bytes]:
+    """Erwartung = Referenz, zusätzlich unabhängig geprüft: die Folge der ^PQ-Zeilen (Pausieren und
+    Schneiden alle N zählen über den ganzen Auftrag, §8)."""
+    def expect(ctx: Context) -> bytes:
+        res = ctx.infos[0]["xres"] if ctx.infos else 203
+        data = ref.encode_job_from_luminance(Runner.images(ctx), ctx.settings, page_sizes=Runner.page_sizes(ctx),
+                                             resolution_dpi=res, max_width=ctx.max_width, gap_dots=ctx.gap,
+                                             copies=ctx.copies, collate=ctx.collate,
+                                             now=ctx.now, time_step=ctx.time_step)
+        actual = format_tails(data)
+        if actual != tails:
+            raise AssertionError("Referenz: ^PQ-Folge %r, erwartet %r" % (actual, tails))
+        return data
+    return expect
 
 
 def fit_cases() -> List[Case]:

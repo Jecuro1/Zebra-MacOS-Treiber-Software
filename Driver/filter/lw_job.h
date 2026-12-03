@@ -27,6 +27,12 @@
  *     Da die Seitenzahl erst am Ende feststeht, wird im Sortiermodus die erste Seite
  *     zurückgehalten, bis eine zweite folgt; ab dann werden alle kodierten Seiten zusätzlich in
  *     eine Zwischendatei geschrieben und am Ende `copies − 1`-mal wiederholt.
+ *   - Pausieren/Schneiden alle N (nur ZPL, §8): gezählt wird über den ganzen Auftrag. Ein Etikett
+ *     mit Menge q wird in Formate geteilt (lw_zpl_groups), damit der Drucker genau nach jedem
+ *     N-ten Etikett des Auftrags pausiert bzw. schneidet – nicht nach dem letzten Etikett des
+ *     Auftrags (Pause) bzw. immer nach dem letzten (Schnitt). Ob ein Etikett das letzte ist, steht
+ *     erst beim nächsten Etikett bzw. in lw_job_finish fest: Hängt die Ausgabe davon ab, wird der
+ *     Schluss des letzten Formats (^PQ … ^XZ) bis dahin zurückgehalten.
  */
 
 #ifndef LW_JOB_H
@@ -110,6 +116,11 @@ typedef struct lw_job {
     int spooled_pages;
 
     long labels_emitted;        /* ausgegebene Etiketten (für ^JUS beim ersten) */
+    long long labels_printed;   /* Summe der Mengen (Pausieren/Schneiden alle N, auftragsweit) */
+    bool tail_pending;          /* Formatschluss (^PQ … ^XZ) zurückgehalten, bis feststeht, ob
+                                   noch ein Etikett folgt (Pausieren/Schneiden alle N) */
+    int tail_quantity;
+    bool tail_first;            /* zurückgehaltener Schluss gehört zum ersten Format (^JUS) */
     long pages_accepted;        /* kodierte (nicht übersprungene) Seiten */
     long pages_skipped_blank;
     long pages_skipped_empty;
@@ -154,5 +165,29 @@ bool lw_job_encode_body(lw_job *job, const lw_bitmap *page, lw_buf *body);
 
 /** Gibt ein Etikett mit Menge `quantity` aus. */
 bool lw_job_emit_label(lw_job *job, const lw_page_record *record, int quantity);
+
+/** Abschluss eines ZPL-Formats beim Pausieren/Schneiden alle N (§8). */
+typedef enum lw_zpl_group_end {
+    LW_GROUP_PLAIN = 0,     /* ^PQn                                   */
+    LW_GROUP_PAUSE,         /* ^PQn,g,0,N – pausiert nach je g Etiketten (und am Formatende) */
+    LW_GROUP_CUT,           /* ^PQn,g,0,Y – schneidet nach je g Etiketten (und am Formatende) */
+    LW_GROUP_CUT_HELD,      /* ^PQn,n,0,Y + ^XB – kein Schnitt am Formatende */
+    LW_GROUP_DEFERRED       /* hängt davon ab, ob danach noch ein Etikett folgt (s. o.) */
+} lw_zpl_group_end;
+
+typedef struct lw_zpl_group {
+    int quantity;
+    int group;              /* g in ^PQn,g,0,… */
+    lw_zpl_group_end end;
+} lw_zpl_group;
+
+/**
+ * Teilt ein Etikett mit Menge `quantity` (> 0), vor dem im Auftrag schon `printed` Etiketten
+ * liegen, für Pausieren (`pause` = true) bzw. Schneiden alle `every` (> 0) Etiketten in höchstens
+ * drei Formate (§8): bis zur nächsten Grenze, volle Gruppen, Rest. Beim Pausieren steht eine
+ * letzte volle Gruppe allein (ihre Pause entfällt, falls sie den Auftrag beendet). Liefert die
+ * Zahl der Formate (1…3) in `out`; nur das letzte kann LW_GROUP_DEFERRED sein.
+ */
+int lw_zpl_groups(long long printed, int quantity, int every, bool pause, lw_zpl_group out[3]);
 
 #endif /* LW_JOB_H */

@@ -371,11 +371,84 @@ bool lw_job_encode_body(lw_job *job, const lw_bitmap *page, lw_buf *body)
 /* Ausgabe                                                                                    */
 /* ------------------------------------------------------------------------------------------ */
 
+int lw_zpl_groups(long long printed, int quantity, int every, bool pause, lw_zpl_group out[3])
+{
+    int count = 0;
+    long long pos = printed;
+    int rest = quantity;
+    while (rest > 0 && count < 3) {
+        int into = (int)(pos % every);
+        int n;
+        if (into != 0) {
+            n = rest < every - into ? rest : every - into;          /* bis zur nächsten Grenze */
+        } else if (rest < every) {
+            n = rest;                                                /* Rest */
+        } else {
+            n = rest - rest % every;                                 /* volle Gruppen */
+            if (rest % every == 0 && pause && n > every)
+                n -= every;                                          /* letzte Gruppe allein */
+        }
+        pos += n;
+        rest -= n;
+        bool boundary = pos % every == 0;
+        lw_zpl_group *g = &out[count++];
+        g->quantity = n;
+        g->group = n < every ? n : every;
+        if (pause)
+            g->end = !boundary ? LW_GROUP_PLAIN : (rest == 0 ? LW_GROUP_DEFERRED : LW_GROUP_PAUSE);
+        else
+            g->end = boundary ? LW_GROUP_CUT : LW_GROUP_DEFERRED;   /* ohne Grenze nur am Ende */
+    }
+    return count;
+}
+
+/* Schluss eines ZPL-Formats: ^PQ, ggf. ^XB, ^JUS (erstes Format), Etikettenendbefehle, ^XZ. */
+static void write_zpl_tail(lw_job *job, int quantity, int group, lw_zpl_group_end end, bool first)
+{
+    const lw_settings *s = &job->s;
+    switch (end) {
+    case LW_GROUP_PAUSE:
+        sink_command(job, "^PQ%d,%d,0,N\n", quantity, group);
+        break;
+    case LW_GROUP_CUT:
+        sink_command(job, "^PQ%d,%d,0,Y\n", quantity, group);
+        break;
+    case LW_GROUP_CUT_HELD:
+        /* ^XB: im Schneidemodus weder Schnitt noch Rückzug nach diesem Format. */
+        sink_command(job, "^PQ%d,%d,0,Y\n^XB\n", quantity, group);
+        break;
+    case LW_GROUP_PLAIN:
+    case LW_GROUP_DEFERRED:
+        sink_command(job, "^PQ%d\n", quantity);
+        break;
+    }
+    if (first && s->save_settings)
+        sink_command(job, "^JUS\n");
+    write_commands_line(job, s->label_end_commands, s->label_end_commands_len);
+    sink_command(job, "^XZ\n");
+}
+
+/* Zurückgehaltenen Formatschluss schreiben: `last` = es folgt kein Etikett mehr. Pause: an der
+ * Grenze pausieren, außer nach dem letzten Etikett; Schnitt: ohne Grenze nur nach dem letzten. */
+static void resolve_tail(lw_job *job, bool last)
+{
+    if (!job->tail_pending)
+        return;
+    job->tail_pending = false;
+    lw_zpl_group_end end;
+    if (job->s.pause_every > 0)
+        end = last ? LW_GROUP_PLAIN : LW_GROUP_PAUSE;
+    else
+        end = last ? LW_GROUP_CUT : LW_GROUP_CUT_HELD;
+    write_zpl_tail(job, job->tail_quantity, job->tail_quantity, end, job->tail_first);
+}
+
 bool lw_job_emit_label(lw_job *job, const lw_page_record *record, int quantity)
 {
     const lw_settings *s = &job->s;
     switch (s->language) {
-    case LW_LANGUAGE_ZPL:
+    case LW_LANGUAGE_ZPL: {
+        resolve_tail(job, false);   /* es folgt ein Etikett */
         if (s->rtc == LW_RTC_EVERY_LABEL || s->rtc == LW_RTC_EVERY_MINUTE) {
             long long now = job_clock(job, job->labels_emitted);
             bool due = s->rtc == LW_RTC_EVERY_LABEL ? job->labels_emitted > 0
@@ -383,18 +456,29 @@ bool lw_job_emit_label(lw_job *job, const lw_page_record *record, int quantity)
             if (due)
                 write_set_time(job, now);
         }
-        lw_sink_write(job->out, record->body.data, record->body.len);
-        if (s->pause_every > 0)
-            sink_command(job, "^PQ%d,%d,0,N\n", quantity, s->pause_every);
-        else if (s->cut_every > 0)
-            sink_command(job, "^PQ%d,%d,0,Y\n", quantity, s->cut_every);
-        else
-            sink_command(job, "^PQ%d\n", quantity);
-        if (job->labels_emitted == 0 && s->save_settings)
-            sink_command(job, "^JUS\n");
-        write_commands_line(job, s->label_end_commands, s->label_end_commands_len);
-        sink_command(job, "^XZ\n");
+        int every = s->pause_every > 0 ? s->pause_every : s->cut_every;
+        bool first = job->labels_emitted == 0;
+        if (every <= 0) {
+            lw_sink_write(job->out, record->body.data, record->body.len);
+            write_zpl_tail(job, quantity, 0, LW_GROUP_PLAIN, first);
+            break;
+        }
+        lw_zpl_group groups[3];
+        int count = lw_zpl_groups(job->labels_printed, quantity, every, s->pause_every > 0, groups);
+        for (int i = 0; i < count; i++) {
+            lw_sink_write(job->out, record->body.data, record->body.len);
+            if (groups[i].end == LW_GROUP_DEFERRED) {
+                job->tail_pending = true;
+                job->tail_quantity = groups[i].quantity;
+                job->tail_first = first;
+            } else {
+                write_zpl_tail(job, groups[i].quantity, groups[i].group, groups[i].end, first);
+            }
+            first = false;
+        }
+        job->labels_printed += quantity;
         break;
+    }
     case LW_LANGUAGE_EPL:
         lw_sink_write(job->out, record->body.data, record->body.len);
         lw_sink_printf(job->out, "P%d\n", quantity);
@@ -592,6 +676,7 @@ bool lw_job_finish(lw_job *job, bool canceled)
     }
     if (!ok)
         return false;
+    resolve_tail(job, true);   /* kein Etikett mehr */
 
     const lw_settings *s = &job->s;
     if (s->language == LW_LANGUAGE_ZPL || s->language == LW_LANGUAGE_EPL)

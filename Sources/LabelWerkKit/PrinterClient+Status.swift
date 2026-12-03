@@ -16,6 +16,9 @@ extension PrinterClient {
     ///
     /// Verbindungen ohne Rückkanal (CUPS) liefern eine Momentaufnahme mit Zustand `unknown`.
     ///
+    /// Kiosk-Fehlerbits aus `~HQES` werden nur ausgewertet, wenn ``lastIdentity`` ein Kioskmodell
+    /// meldet (``StatusInterpreter/isKioskModel(_:)``).
+    ///
     /// - Throws: ``PrinterClientError/noResponse(_:)``, wenn der Drucker auf keine der Abfragen
     ///   antwortet.
     public func status() async throws -> PrinterStatusSnapshot {
@@ -71,7 +74,11 @@ extension PrinterClient {
             }
             throw PrinterClientError.noResponse("Statusabfrage")
         }
-        return StatusInterpreter.snapshot(hostStatus: hostStatus, query: query, sgd: sgd)
+        // Kiosk-Fehlerbits (~HQES 0x1000–0x80000 außer Pause) gelten laut ZPL-Handbuch nur für
+        // Kioskdrucker (KR403). Bei allen anderen Modellen werden sie ignoriert; die Rohbits bleiben
+        // in `queryStatus` erhalten (StatusInterpreter.ignoredKioskFlags).
+        let kiosk = StatusInterpreter.isKioskModel(lastIdentity?.model)
+        return StatusInterpreter.snapshot(hostStatus: hostStatus, query: query, sgd: sgd, kiosk: kiosk)
     }
 
     // MARK: - Identität

@@ -476,7 +476,7 @@ class Settings:
     mark_offset: Optional[int] = None      # ^MNM,n (nur BlackMark), −80…283
     stop_at_last: bool = False             # nur Continuous
     stop_offset: int = 0                   # 0…32000 Punkte
-    pause_every: int = 0                   # ^PQn,p,0,N (Vorrang vor cut_every)
+    pause_every: int = 0                   # Pause nach je N Etiketten des Auftrags (Vorrang vor cut_every, §8)
     control_chars: Optional[Tuple[int, int, int]] = None   # None = Standard, sonst (^, ~, ,)-Ersatz
     rtc: Optional[str] = None              # JobStart / EveryLabel / EveryMinute
     cancel_before: bool = False            # ~JA
@@ -811,6 +811,39 @@ def graphic_data(bm: Bitmap, compression: str) -> bytes:
     return z64_encode(raw)
 
 
+def zpl_groups(printed: int, quantity: int, every: int, pause: bool, last: bool) -> List[Tuple[int, int, str]]:
+    """Pausieren/Schneiden alle `every` Etiketten, gezählt über den ganzen Auftrag (§8): teilt ein
+    Etikett mit Menge `quantity`, vor dem `printed` Etiketten liegen, in Formate (Menge, Gruppe g,
+    Abschluss). Abschluss: "plain" ^PQn, "pause" ^PQn,g,0,N, "cut" ^PQn,g,0,Y, "cut_held"
+    ^PQn,n,0,Y + ^XB (kein Schnitt). Formate: bis zur nächsten Grenze, volle Gruppen, Rest; beim
+    Pausieren steht eine letzte volle Gruppe allein. Pause an jeder Grenze außer nach dem letzten
+    Etikett des Auftrags (`last` und Format endet den Auftrag); Schnitt an jeder Grenze und nach dem
+    letzten Etikett, sonst ^XB."""
+    result = []
+    pos, rest = printed, quantity
+    while rest > 0:
+        into = pos % every
+        if into:
+            n = min(rest, every - into)
+        elif rest < every:
+            n = rest
+        else:
+            n = rest - rest % every
+            if rest % every == 0 and pause and n > every:
+                n -= every
+        pos += n
+        rest -= n
+        boundary = pos % every == 0
+        final = rest == 0 and last
+        group = min(n, every)
+        if pause:
+            end = "pause" if boundary and not final else "plain"
+        else:
+            end = "cut" if boundary or final else "cut_held"
+        result.append((n, group, end))
+    return result
+
+
 def label_sequence(count: int, copies: int, collate: bool) -> List[Tuple[int, int]]:
     q = max(1, min(MAX_QUANTITY, copies))
     if collate and count > 1:
@@ -866,6 +899,7 @@ def encode_job(pages: Sequence[Bitmap], settings: Settings, *, resolution_dpi: i
             cmd("^XA^MF%s,%s^XZ\n" % (ZPL_CODES["media_action"][s.power_up_action],
                                      ZPL_CODES["media_action"][s.head_close_action]))
         last_st = start_time
+        printed = 0                  # Etiketten vor dem aktuellen (Pausieren/Schneiden alle N)
         if s.rtc:
             cmd(set_time_line(start_time) + "\n")
         for n, (index, qty) in enumerate(seq):
@@ -875,6 +909,7 @@ def encode_job(pages: Sequence[Bitmap], settings: Settings, *, resolution_dpi: i
                 if (n > 0) if s.rtc == "EveryLabel" else (t - last_st >= 60):
                     cmd(set_time_line(t) + "\n")
                     last_st = t
+            body_start = len(out)
             cmd("^XA\n")
             raw_line(s.label_start_commands)
             head = []
@@ -899,16 +934,28 @@ def encode_job(pages: Sequence[Bitmap], settings: Settings, *, resolution_dpi: i
             cmd("".join(h + "\n" for h in head) + "^FO0,0^GFA,%d,%d,%d," % (total, total, bm.bpr))
             out.extend(graphic_data(bm, s.compression))
             cmd("^FS\n")
-            if s.pause_every > 0:
-                cmd("^PQ%d,%d,0,N\n" % (qty, s.pause_every))
-            elif s.cut_every > 0:
-                cmd("^PQ%d,%d,0,Y\n" % (qty, s.cut_every))
+            body = bytes(out[body_start:])
+            every = s.pause_every if s.pause_every > 0 else s.cut_every
+            if every > 0:
+                groups = zpl_groups(printed, qty, every, s.pause_every > 0, last=n == len(seq) - 1)
             else:
-                cmd("^PQ%d\n" % qty)
-            if n == 0 and s.save_settings:
-                cmd("^JUS\n")
-            raw_line(s.label_end_commands)
-            cmd("^XZ\n")
+                groups = [(qty, 0, "plain")]
+            printed += qty
+            for g, (count, group, end) in enumerate(groups):
+                if g > 0:
+                    out.extend(body)
+                if end == "pause":
+                    cmd("^PQ%d,%d,0,N\n" % (count, group))
+                elif end == "cut":
+                    cmd("^PQ%d,%d,0,Y\n" % (count, group))
+                elif end == "cut_held":
+                    cmd("^PQ%d,%d,0,Y\n^XB\n" % (count, group))
+                else:
+                    cmd("^PQ%d\n" % count)
+                if n == 0 and g == 0 and s.save_settings:
+                    cmd("^JUS\n")
+                raw_line(s.label_end_commands)
+                cmd("^XZ\n")
         raw_line(s.end_commands)
     elif s.language == "EPL":
         if s.cancel_before:

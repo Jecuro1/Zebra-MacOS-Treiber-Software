@@ -46,14 +46,14 @@ struct HostQueryTests {
         ("00000080", .printheadDetectionError),
         ("00000100", .invalidFirmwareConfig),
         ("00000200", .printheadThermistorOpen),
-        ("00000400", .clearPaperPathFailed),
-        ("00000800", .paperFeedError),
-        ("00001000", .presenterNotRunning),
-        ("00002000", .paperJamDuringRetract),
-        ("00004000", .blackMarkNotFound),
-        ("00008000", .blackMarkCalibrateError),
-        ("00010000", .retractTimeout),
-        ("00020000", .paused),
+        ("00001000", .paperJamDuringRetract),
+        ("00002000", .presenterNotRunning),
+        ("00004000", .paperFeedError),
+        ("00008000", .clearPaperPathFailed),
+        ("00010000", .paused),
+        ("00020000", .retractTimeout),
+        ("00040000", .blackMarkCalibrateError),
+        ("00080000", .blackMarkNotFound),
     ])
     func mapsErrorFlag(hex: String, flag: PrinterErrorFlags) throws {
         let text = "\u{02}\r\n  PRINTER STATUS\r\n   ERRORS:         1 00000000 \(hex)\r\n   WARNINGS:       0 00000000 00000000\r\n\u{03}"
@@ -85,12 +85,18 @@ struct HostQueryTests {
         #expect(status.warnings.displayNames.count == 1)
     }
 
+    /// ZPL-II-Handbuch, ~HQ, Tabelle „Error Flags“ (docs.zebra.com …/r-zpl-hq.html): Pause = 0x10000
+    /// für alle Drucker; 0x1000–0x8000 und 0x20000–0x80000 nur KR403; 0x400/0x800 undokumentiert.
     @Test("Bitwerte entsprechen der Spezifikation")
     func flagRawValues() {
         #expect(PrinterErrorFlags.known.map(\.flag.rawValue) == [
-            0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800,
-            0x1000, 0x2000, 0x4000, 0x8000, 0x10000, 0x20000,
+            0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200,
+            0x1000, 0x2000, 0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000,
         ])
+        #expect(PrinterErrorFlags.paused.rawValue == 0x10000)
+        #expect(PrinterErrorFlags.kioskOnly.rawValue == 0xEF000)
+        #expect(PrinterErrorFlags(rawValue: 0x400).unknownFlags.rawValue == 0x400)
+        #expect(PrinterErrorFlags(rawValue: 0x800).unknownFlags.rawValue == 0x800)
         #expect(PrinterWarningFlags.known.map(\.flag.rawValue) == [
             0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800,
         ])
@@ -345,11 +351,11 @@ struct HostQueryTests {
 
     @Test("Bekannte und unbekannte Bits")
     func knownAndUnknownFlags() {
-        #expect(PrinterErrorFlags.knownMask.rawValue == 0x3FFFF)
+        #expect(PrinterErrorFlags.knownMask.rawValue == 0xFF3FF)
         #expect(PrinterWarningFlags.knownMask.rawValue == 0xFFF)
-        let errors = PrinterErrorFlags(rawValue: 0x1_0004_0005)
-        #expect(errors.unknownFlags.rawValue == 0x1_0004_0000)
-        #expect(errors.displayNames == ["Medium leer", "Druckkopf offen", "Unbekannter Fehler 0x100040000"])
+        let errors = PrinterErrorFlags(rawValue: 0x1_0010_0005)
+        #expect(errors.unknownFlags.rawValue == 0x1_0010_0000)
+        #expect(errors.displayNames == ["Medium leer", "Druckkopf offen", "Unbekannter Fehler 0x100100000"])
         #expect(PrinterErrorFlags([.mediaOut, .paused]).unknownFlags.isEmpty)
         #expect(PrinterWarningFlags(rawValue: 0x1002).unknownFlags.rawValue == 0x1000)
     }

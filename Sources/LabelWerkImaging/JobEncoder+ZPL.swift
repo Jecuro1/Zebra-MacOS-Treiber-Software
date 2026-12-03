@@ -102,3 +102,78 @@ struct RTCClock {
         return dialect.setClock(epochSeconds: seconds, timeZone: timeZone)
     }
 }
+
+/// Pausieren bzw. Schneiden alle N Etiketten, gezählt über den **ganzen** Auftrag
+/// (ARCHITECTURE.md §8, gleich in `lw_zpl_groups` im C-Filter und `zpl_groups` in der Referenz).
+///
+/// Zebra pausiert (`^PQq,p,0,N`) bzw. schneidet (`^PQq,p,0,Y`) nach jeder Gruppe von p Etiketten
+/// **und am Ende der Menge eines Formats**. Mit einem Format je Seite hieße `^PQ1,10,0,N` deshalb
+/// „Pause nach jedem Etikett“ (Meldung ZD421). Stattdessen wird ein Etikett mit Menge q, vor dem
+/// im Auftrag schon `printed` Etiketten liegen, in höchstens drei Formate geteilt – bis zur nächsten
+/// Grenze, volle Gruppen, Rest – und nur ein Format, das an einer Grenze (Vielfaches von N) endet,
+/// pausiert bzw. schneidet:
+///
+/// * Pause: `^PQn,g,0,N` an jeder Grenze, **außer** nach dem letzten Etikett des Auftrags (eine
+///   letzte volle Gruppe steht dafür allein); Formate ohne Grenze `^PQn`.
+/// * Schnitt: `^PQn,g,0,Y` an jeder Grenze und nach dem letzten Etikett des Auftrags; Formate ohne
+///   Grenze davor `^PQn,n,0,Y` + `^XB` (im Schneidemodus kein Schnitt, kein Rückzug).
+///
+/// g = min(n, N): Ein Format aus vollen Gruppen pausiert/schneidet nach je N, ein kürzeres genau an
+/// seinem Ende.
+struct ZPLGroups {
+    enum End: Equatable {
+        case plain          // ^PQn
+        case pause          // ^PQn,g,0,N
+        case cut            // ^PQn,g,0,Y
+        case cutHeld        // ^PQn,g,0,Y + ^XB
+    }
+
+    struct Format: Equatable {
+        var quantity: Int
+        var group: Int
+        var end: End
+    }
+
+    /// Formate für ein Etikett mit Menge `quantity` (> 0) nach `printed` Etiketten des Auftrags;
+    /// `last`: Es ist das letzte Etikett des Auftrags. `every` > 0.
+    static func formats(printed: Int, quantity: Int, every: Int, pause: Bool, last: Bool) -> [Format] {
+        var result: [Format] = []
+        var position = printed
+        var rest = quantity
+        while rest > 0 {
+            let into = position % every
+            var n: Int
+            if into != 0 {
+                n = min(rest, every - into)               // bis zur nächsten Grenze
+            } else if rest < every {
+                n = rest                                  // Rest
+            } else {
+                n = rest - rest % every                   // volle Gruppen
+                if rest % every == 0 && pause && n > every { n -= every }   // letzte Gruppe allein
+            }
+            position += n
+            rest -= n
+            let boundary = position % every == 0
+            let final = rest == 0 && last
+            let end: End
+            if pause {
+                end = boundary && !final ? .pause : .plain
+            } else {
+                end = boundary || final ? .cut : .cutHeld
+            }
+            result.append(Format(quantity: n, group: min(n, every), end: end))
+        }
+        return result
+    }
+
+    /// Schlusszeile(n) eines Formats ohne `^JUS`/Endbefehle/`^XZ`.
+    static func lines(_ format: Format, dialect z: ZPLDialect) -> [String] {
+        let q = String(format.quantity), g = String(format.group)
+        switch format.end {
+        case .plain: return [z.format("PQ", q)]
+        case .pause: return [z.format("PQ", q, g, "0", "N")]
+        case .cut: return [z.format("PQ", q, g, "0", "Y")]
+        case .cutHeld: return [z.format("PQ", q, g, "0", "Y"), z.format("XB")]
+        }
+    }
+}

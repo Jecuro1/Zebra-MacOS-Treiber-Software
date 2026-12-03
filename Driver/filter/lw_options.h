@@ -190,7 +190,7 @@ typedef struct lw_settings {
     int mark_offset;         /* −80…283 Punkte oder LW_UNSET (^MNM,n – nur schwarze Marke) */
     bool stop_at_last;       /* Endlosmaterial: Seite nach dem letzten Element beenden */
     int stop_offset;         /* 0…32000 Punkte nach dem letzten Element */
-    int pause_every;         /* 0…9999: ^PQn,p,0,N (Vorrang vor cut_every) */
+    int pause_every;         /* 0…9999: Pause nach je N Etiketten des Auftrags (§8, Vorrang vor cut_every) */
     bool control_printer;    /* lwControlChars=Printer („Intern“): eigene Steuerzeichen */
     int format_prefix;       /* 33…126, Standard '^' (nur mit control_printer wirksam) */
     int control_prefix;      /* 33…126, Standard '~' */

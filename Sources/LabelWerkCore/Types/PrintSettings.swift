@@ -36,7 +36,8 @@ public struct PrintSettings: Codable, Hashable, Sendable {
     public var threshold: Int
     public var compression: GraphicCompression
 
-    /// Nach jeweils N Etiketten schneiden (0 = nur am Auftragsende).
+    /// Nach jeweils N Etiketten des Auftrags schneiden (und nach dem letzten), 0 = Verhalten des
+    /// Druckmodus. Gezählt wird über den ganzen Auftrag (ARCHITECTURE.md §8).
     public var cutEvery: Int
     /// Vor dem Auftrag kalibrieren (`~JC`).
     public var calibrateBeforeJob: Bool
@@ -63,8 +64,8 @@ public struct PrintSettings: Codable, Hashable, Sendable {
     public var stopAtLastElement: Bool
     /// Stoppversatz in Punkten 0…32000 (nur mit ``stopAtLastElement``).
     public var stopOffset: Int
-    /// Nach jeweils N Etiketten pausieren (`^PQ{n},{N},0,N`), 0…9999; 0 = keine Pause.
-    /// Hat Vorrang vor ``cutEvery``.
+    /// Nach jeweils N Etiketten des Auftrags pausieren (nicht nach dem letzten), 0…9999; 0 = keine
+    /// Pause. Gezählt wird über den ganzen Auftrag (ARCHITECTURE.md §8). Hat Vorrang vor ``cutEvery``.
     public var pauseEvery: Int
     /// Steuerzeichen: `nil` = Standard (`^ ~ ,`), sonst die im Drucker eingestellten Zeichen („Intern“).
     public var controlCharacters: ControlCharacters?

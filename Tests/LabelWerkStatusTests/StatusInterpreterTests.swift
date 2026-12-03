@@ -302,10 +302,11 @@ struct StatusInterpreterTests {
     // MARK: Review-Regressionen
 
     @Test("Unbekannte ~HQES-Fehlerbits → Fehler, nie „Bereit“", arguments: [
-        PrinterErrorFlags(rawValue: 0x0004_0000),           // Gruppe 1, oberhalb der bekannten Bits
+        PrinterErrorFlags(rawValue: 0x0010_0000),           // Gruppe 1, oberhalb der bekannten Bits
+        PrinterErrorFlags(rawValue: 0x0000_0400),           // undokumentiert
         PrinterErrorFlags(rawValue: 0x8000_0000),           // höchstes Bit in Gruppe 1
         PrinterErrorFlags(group2: 0x1, group1: 0),           // Gruppe 2
-        PrinterErrorFlags(group2: 0x1, group1: 0x0002_0000), // unbekannt + Pause → Fehler hat Vorrang
+        PrinterErrorFlags(group2: 0x1, group1: 0x0001_0000), // unbekannt + Pause → Fehler hat Vorrang
     ])
     func unknownErrorBits(flags: PrinterErrorFlags) {
         let s = snapshot(nil, HostQueryStatus(errors: flags))
@@ -320,11 +321,11 @@ struct StatusInterpreterTests {
 
     @Test("Unbekannte Fehlerbits aus der Druckerantwort (End-to-End)")
     func unknownErrorBitsFromResponse() throws {
-        let query = try HostQueryParser.parse(TestSupport.data("ERRORS: 1 00000000 00040000\r\nWARNINGS: 0 00000000 00000000"))
+        let query = try HostQueryParser.parse(TestSupport.data("ERRORS: 1 00000000 00100000\r\nWARNINGS: 0 00000000 00000000"))
         let s = snapshot(nil, query)
         #expect(s.state == .error)
         #expect(!s.isReady)
-        #expect(query.errors.displayNames == ["Unbekannter Fehler 0x40000"])
+        #expect(query.errors.displayNames == ["Unbekannter Fehler 0x100000"])
         let group2 = try HostQueryParser.parse(TestSupport.data("ERRORS: 1 00000001 00000000"))
         #expect(snapshot(nil, group2).state == .error)
     }
@@ -381,5 +382,70 @@ struct StatusInterpreterTests {
     func sgdStatusValues(sgd: [String: String], expected: PrinterState) {
         #expect(StatusInterpreter.hasSGDStatus(sgd))
         #expect(snapshot(nil, nil, sgd: sgd).state == expected)
+    }
+
+    // MARK: Kiosk-Fehlerbits (Regression ZD421: „Papiervorschubfehler“ + „Drucker pausiert“)
+
+    @Test("Pausierter ZD421 (~HQES 0x10000): nur „Drucker pausiert“, kein Papiervorschubfehler")
+    func pausedZD421() throws {
+        let query = try HostQueryParser.parse(TestSupport.data(
+            "\u{02}\r\n  PRINTER STATUS\r\n   ERRORS:         1 00000000 00010000\r\n"
+                + "   WARNINGS:       0 00000000 00000000\r\n\u{03}"))
+        #expect(query.errors == .paused)
+        let hs = HostStatus(paused: true)
+        for kiosk in [false, true] {
+            let s = StatusInterpreter.snapshot(hostStatus: hs, query: query, now: Self.now, kiosk: kiosk)
+            #expect(s.state == .paused)
+            #expect(s.alerts.map(\.kind) == [.paused])
+            #expect(!s.hasAlert(.paperFeedError))
+        }
+    }
+
+    @Test("Kiosk-Fehlerbits nur bei Kioskdruckern", arguments: [
+        (PrinterErrorFlags.paperJamDuringRetract, AlertKind.paperFeedError),
+        (.presenterNotRunning, .paperFeedError),
+        (.paperFeedError, .paperFeedError),
+        (.clearPaperPathFailed, .paperFeedError),
+        (.retractTimeout, .paperFeedError),
+        (.blackMarkCalibrateError, .blackMarkNotFound),
+        (.blackMarkNotFound, .blackMarkNotFound),
+    ])
+    func kioskOnlyBits(flag: PrinterErrorFlags, kind: AlertKind) {
+        let query = HostQueryStatus(errors: flag)
+        let other = StatusInterpreter.snapshot(hostStatus: HostStatus(), query: query, now: Self.now)
+        #expect(other.state == .ready)
+        #expect(other.alerts.isEmpty)
+        #expect(other.queryStatus == query)  // Rohdaten bleiben erhalten
+        #expect(StatusInterpreter.ignoredKioskFlags(query, kiosk: false) == flag)
+        let kiosk = StatusInterpreter.snapshot(hostStatus: HostStatus(), query: query, now: Self.now, kiosk: true)
+        #expect(kiosk.state == .error)
+        #expect(kiosk.alerts.map(\.kind) == [kind])
+        #expect(StatusInterpreter.ignoredKioskFlags(query, kiosk: true).isEmpty)
+    }
+
+    @Test("Kiosk-Bits neben echten Fehlern und Pause")
+    func kioskBitsMixed() {
+        let query = HostQueryStatus(errors: [.headOpen, .paused, .paperFeedError, .retractTimeout])
+        let s = StatusInterpreter.snapshot(hostStatus: nil, query: query, now: Self.now)
+        #expect(s.state == .error)
+        #expect(s.alerts.map(\.kind) == [.headOpen, .paused])
+        let paused = StatusInterpreter.snapshot(hostStatus: nil, query: HostQueryStatus(errors: [.paused, .paperFeedError]),
+                                                now: Self.now)
+        #expect(paused.state == .paused)
+        #expect(paused.alerts.map(\.kind) == [.paused])
+    }
+
+    @Test("Kioskmodelle erkennen", arguments: [
+        ("KR403", true), ("ZEBRA KR403", true), ("KR203", true), ("kr-403", true), ("TTP 2030", true),
+        ("TTP8200", true), ("ZD421", false), ("ZD421t-203dpi ZPL", false), ("ZT411", false), ("KR", false),
+        ("KRONOS 12", false), ("", false),
+    ])
+    func kioskModels(model: String, expected: Bool) {
+        #expect(StatusInterpreter.isKioskModel(model) == expected)
+    }
+
+    @Test("Unbekanntes Modell: Kiosk-Bits ignoriert")
+    func unknownModelIsNotKiosk() {
+        #expect(!StatusInterpreter.isKioskModel(nil))
     }
 }

@@ -81,7 +81,7 @@ struct JobEncoderTests {
         ^POI
         ^PMY
         ^FO0,0^GFA,6,6,2,C,0040FFC0^FS
-        ^PQ3,5,0,Y
+        ^PQ3,3,0,Y
         ^JUS
         ^XZ
         ^XA^FXende^XZ
@@ -156,20 +156,11 @@ struct JobEncoderTests {
         ^XZ
 
         """)
-        // Eine Seite + Sortieren → ^PQ{copies}
+        // Eine Seite + Sortieren → ^PQ{copies}; Schneiden alle 2: volle Gruppen, dann der Rest
+        // (Schnitt nach dem letzten Etikett) – je Format mit vollständigem Rumpf.
         let single = try Self.zpl(PrintSettings(compression: .acs, cutEvery: 2)).encode(pages: [Self.pageB], copies: 7, collate: true)
-        #expect(Self.text(single) == """
-        ^XA
-        ^PW8
-        ^LL2
-        ^LH0,0
-        ^PON
-        ^PMN
-        ^FO0,0^GFA,2,2,1,!81^FS
-        ^PQ7,2,0,Y
-        ^XZ
-
-        """)
+        let bodyB = "^XA\n^PW8\n^LL2\n^LH0,0\n^PON\n^PMN\n^FO0,0^GFA,2,2,1,!81^FS\n"
+        #expect(Self.text(single) == bodyB + "^PQ6,2,0,Y\n^XZ\n" + bodyB + "^PQ1,1,0,Y\n^XZ\n")
     }
 
     @Test("Viele sortierte Kopien: Seitenfolge wird vollständig wiederholt")
@@ -311,7 +302,7 @@ struct JobEncoderTests {
         ^PON
         ^PMN
         ^FO0,0^GFA,2,2,1,FF81^FS
-        ^PQ1,9999,0,Y
+        ^PQ1,1,0,Y
         ^XZ
 
         """)

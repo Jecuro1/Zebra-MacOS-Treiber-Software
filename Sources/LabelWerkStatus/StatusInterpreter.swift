@@ -36,10 +36,17 @@ public enum StatusInterpreter {
     /// 4. mindestens eine Warnung → `warning`
     /// 5. Restetiketten > 0 oder Formate im Empfangspuffer > 0 → `printing`
     /// 6. sonst → `ready`
+    ///
+    /// `kiosk`: Der Drucker ist ein Kioskdrucker (siehe ``isKioskModel(_:)``). Nur dann werden die
+    /// Kiosk-Fehlerbits aus `~HQES` (``PrinterErrorFlags/kioskOnly``, z. B. Papiervorschubfehler)
+    /// ausgewertet; bei allen anderen Druckern werden sie ignoriert – sie erzeugen weder Meldungen
+    /// noch einen Fehlerzustand. ``PrinterStatusSnapshot/queryStatus`` enthält weiterhin die
+    /// Rohdaten.
     public static func snapshot(hostStatus: HostStatus?, query: HostQueryStatus?, sgd: [String: String] = [:],
-                                now: Date = Date()) -> PrinterStatusSnapshot {
-        let alerts = self.alerts(hostStatus: hostStatus, query: query, sgd: sgd)
-        let state = self.state(alerts: alerts, hostStatus: hostStatus, query: query,
+                                now: Date = Date(), kiosk: Bool = false) -> PrinterStatusSnapshot {
+        let effective = query.map { effectiveQuery($0, kiosk: kiosk) }
+        let alerts = self.alerts(hostStatus: hostStatus, query: effective, sgd: sgd)
+        let state = self.state(alerts: alerts, hostStatus: hostStatus, query: effective,
                                hasSGDStatus: hasSGDStatus(sgd))
         return PrinterStatusSnapshot(
             timestamp: now,
@@ -54,6 +61,38 @@ public enum StatusInterpreter {
             batteryPercent: sgd[SGDKey.batteryPercent].flatMap(integer(fromSGD:)).map { min(100, max(0, $0)) },
             sgd: sgd
         )
+    }
+
+    // MARK: Kioskdrucker
+
+    /// `~HQES` so, wie es für einen Drucker ausgewertet wird: ohne Kiosk-Fehlerbits, wenn er kein
+    /// Kioskdrucker ist.
+    public static func effectiveQuery(_ query: HostQueryStatus, kiosk: Bool) -> HostQueryStatus {
+        kiosk ? query : HostQueryStatus(errors: query.errors.withoutKioskOnly, warnings: query.warnings)
+    }
+
+    /// Kiosk-Fehlerbits, die bei einem Drucker ohne Kioskfunktion ignoriert werden (für das Log).
+    public static func ignoredKioskFlags(_ query: HostQueryStatus?, kiosk: Bool) -> PrinterErrorFlags {
+        guard let query, !kiosk else { return [] }
+        return query.errors.intersection(.kioskOnly)
+    }
+
+    /// `true` für Kioskdrucker nach Modellbezeichnung (`~HI`/`device.product_name`), z. B.
+    /// „KR403“, „ZEBRA KR203“, „KR-403“ oder „TTP 2030“. Unbekanntes Modell (`nil`) → `false`.
+    public static func isKioskModel(_ model: String?) -> Bool {
+        guard let model else { return false }
+        let words = model.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        for (index, word) in words.enumerated() {
+            for prefix in ["KR", "TTP"] where word.hasPrefix(prefix) {
+                let rest = word.dropFirst(prefix.count)
+                if !rest.isEmpty, rest.allSatisfy(\.isNumber) { return true }
+                // „KR-403“, „TTP 2030“: Zahl im nächsten Wort.
+                if rest.isEmpty, index + 1 < words.count, let next = words[index + 1].first, next.isNumber {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // MARK: Meldungen
@@ -87,12 +126,14 @@ public enum StatusInterpreter {
         return kinds
     }
 
-    /// Meldungen aus `~HQES`. Kiosk-Sensorbits erzeugen keine Meldungen.
+    /// Meldungen aus `~HQES`. Kiosk-Sensorbits erzeugen keine Meldungen. Kiosk-Fehlerbits
+    /// (``PrinterErrorFlags/kioskOnly``) werden hier übersetzt; ob sie für den Drucker gelten,
+    /// entscheidet ``snapshot(hostStatus:query:sgd:now:kiosk:)``.
     ///
     /// Unbekannte Fehlerbits (``PrinterErrorFlags/unknownFlags``) haben keine passende
     /// ``AlertKind`` und erzeugen daher keine Meldung – eine fachfremde Meldungsart würde eine
     /// falsche Diagnose samt falscher Handlungsanweisung anzeigen. Sie setzen den Gesamtzustand
-    /// aber auf `error` (siehe ``snapshot(hostStatus:query:sgd:now:)``); ihre Bezeichnung liefert
+    /// aber auf `error` (siehe ``snapshot(hostStatus:query:sgd:now:kiosk:)``); ihre Bezeichnung liefert
     /// ``PrinterErrorFlags/displayNames`` („Unbekannter Fehler 0x…“).
     public static func alertKinds(for query: HostQueryStatus) -> Set<AlertKind> {
         let errorMapping: [(PrinterErrorFlags, AlertKind)] = [
@@ -106,14 +147,14 @@ public enum StatusInterpreter {
             (.printheadDetectionError, .printheadDetectionError),
             (.invalidFirmwareConfig, .invalidFirmwareConfig),
             (.printheadThermistorOpen, .printheadDetectionError),
-            (.clearPaperPathFailed, .paperFeedError),
-            (.paperFeedError, .paperFeedError),
-            (.presenterNotRunning, .paperFeedError),
             (.paperJamDuringRetract, .paperFeedError),
-            (.blackMarkNotFound, .blackMarkNotFound),
-            (.blackMarkCalibrateError, .blackMarkNotFound),
-            (.retractTimeout, .paperFeedError),
+            (.presenterNotRunning, .paperFeedError),
+            (.paperFeedError, .paperFeedError),
+            (.clearPaperPathFailed, .paperFeedError),
             (.paused, .paused),
+            (.retractTimeout, .paperFeedError),
+            (.blackMarkCalibrateError, .blackMarkNotFound),
+            (.blackMarkNotFound, .blackMarkNotFound),
         ]
         let warningMapping: [(PrinterWarningFlags, AlertKind)] = [
             (.needCalibration, .needsCalibration),
@@ -158,7 +199,7 @@ public enum StatusInterpreter {
         !placeholderValues.contains(normalizedWord(raw))
     }
 
-    /// Gesamtzustand gemäß den Regeln in ``snapshot(hostStatus:query:sgd:now:)``.
+    /// Gesamtzustand gemäß den Regeln in ``snapshot(hostStatus:query:sgd:now:kiosk:)``.
     static func state(alerts: [PrinterAlert], hostStatus: HostStatus?, query: HostQueryStatus?,
                       hasSGDStatus: Bool) -> PrinterState {
         if hostStatus == nil, query == nil, !hasSGDStatus { return .unknown }

@@ -1121,14 +1121,14 @@ static void test_job_zpl(void)
     CHECK_INT(cap.quantities[0], 1);
     lw_buf_free(&cap.out);
 
-    /* Minimal: nur Pflichtzeilen; ACS; Schnitt alle 5 */
+    /* Minimal: nur Pflichtzeilen; ACS; Schnitt alle 5 (3 Etiketten: Schnitt nur am Auftragsende) */
     lw_settings_init(&s);
     s.compression = LW_COMPRESSION_ACS;
     s.cut_every = 5;
     s.tear_off = 10;
     sample_page(&page);
     run_job(&cap, &s, 203, 0, -1, 3, true, &page, 1, false);
-    CHECK_BUF_STR(cap.out, "~TA010\n^XA\n^PW10\n^LL2\n^LH0,0\n^PON\n^PMN\n^FO0,0^GFA,4,4,2,C040,^FS\n^PQ3,5,0,Y\n^XZ\n");
+    CHECK_BUF_STR(cap.out, "~TA010\n^XA\n^PW10\n^LL2\n^LH0,0\n^PON\n^PMN\n^FO0,0^GFA,4,4,2,C040,^FS\n^PQ3,3,0,Y\n^XZ\n");
     CHECK_INT(cap.quantities[0], 3);
     lw_buf_free(&cap.out);
 
@@ -1398,6 +1398,178 @@ static void test_job_copies(void)
 /* Wie der Filter: ohne vorheriges lw_job_begin – der Kopf entsteht erst mit der ersten Seite
  * bzw. in lw_job_finish. Liefert die Rückgabe von lw_job_finish; `begun` meldet, ob der
  * Auftragskopf geschrieben wurde. */
+/* Formatschlüsse eines ZPL-Auftrags: je Format der Text ab ^PQ bis vor ^XZ, Zeilenumbrüche als
+ * Leerzeichen, Formate durch | getrennt (z. B. "^PQ20,10,0,N|^PQ5"). */
+static void format_tails(const lw_buf *b, char *out, size_t size)
+{
+    size_t n = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i + 3 <= b->len; i++) {
+        if (memcmp(b->data + i, "^PQ", 3) != 0)
+            continue;
+        if (n > 0 && n + 1 < size)
+            out[n++] = '|';
+        for (size_t k = i; k + 4 <= b->len && memcmp(b->data + k, "^XZ\n", 4) != 0; k++) {
+            char c = (char)b->data[k];
+            if (n + 1 < size)
+                out[n++] = c == '\n' ? ' ' : c;
+        }
+        while (n > 0 && out[n - 1] == ' ')
+            n--;
+        out[n] = '\0';
+    }
+}
+
+#define CHECK_TEXT(actual, expected) CHECK_BYTES(actual, strlen(actual), expected, strlen(expected))
+
+typedef struct group_case {
+    int pause_every, cut_every, pages, copies;
+    bool collate;
+    const char *tails;
+} group_case;
+
+/* Pausieren/Schneiden alle N, gezählt über den ganzen Auftrag (§8). Regression: Jede Seite bekam
+ * ^PQ1,N,0,N – der Drucker (ZD421) pausierte nach jedem Etikett statt nach jedem N-ten. */
+static void test_job_groups(void)
+{
+    static const group_case cases[] = {
+        /* Pause: eine Seite, 25 Kopien → 10, Pause, 10, Pause, 5 */
+        { 10, 0, 1, 25, true, "^PQ20,10,0,N|^PQ5" },
+        /* 25 Seiten je 1 → Pause nach Etikett 10 und 20, nicht nach jedem */
+        { 10, 0, 25, 1, true,
+          "^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1,1,0,N|"
+          "^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1,1,0,N|"
+          "^PQ1|^PQ1|^PQ1|^PQ1|^PQ1" },
+        /* 20 Seiten: keine Pause nach dem letzten Etikett des Auftrags */
+        { 10, 0, 20, 1, true,
+          "^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1,1,0,N|"
+          "^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1" },
+        /* Kopien über die Grenze: 3 Seiten × 4 einzeln → 4, 4, 2 | Pause | 2 */
+        { 10, 0, 3, 4, false, "^PQ4|^PQ4|^PQ2,2,0,N|^PQ2" },
+        /* sortiert: 12 Etiketten je 1 → Pause nach dem zehnten */
+        { 10, 0, 3, 4, true,
+          "^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1|^PQ1,1,0,N|^PQ1|^PQ1" },
+        /* Kopf, volle Gruppen, Rest: 2 Seiten × 17 → 10|7 und 3|10|4 */
+        { 10, 0, 2, 17, false, "^PQ10,10,0,N|^PQ7|^PQ3,3,0,N|^PQ10,10,0,N|^PQ4" },
+        /* genau volle Gruppen: die letzte steht allein und pausiert nicht */
+        { 10, 0, 1, 30, true, "^PQ20,10,0,N|^PQ10" },
+        { 10, 0, 1, 10, true, "^PQ10" },
+        /* nach jedem Etikett, außer dem letzten */
+        { 1, 0, 1, 3, true, "^PQ2,1,0,N|^PQ1" },
+        { 1, 0, 3, 1, true, "^PQ1,1,0,N|^PQ1,1,0,N|^PQ1" },
+        /* größer als der Auftrag: nie */
+        { 9999, 0, 3, 3, false, "^PQ3|^PQ3|^PQ3" },
+        /* Pause hat Vorrang vor dem Schneiden */
+        { 4, 2, 1, 8, true, "^PQ4,4,0,N|^PQ4" },
+        /* Schneiden: ohne Grenze nur nach dem letzten Etikett, sonst ^XB */
+        { 0, 5, 1, 3, true, "^PQ3,3,0,Y" },
+        { 0, 2, 5, 1, true,
+          "^PQ1,1,0,Y ^XB|^PQ1,1,0,Y|^PQ1,1,0,Y ^XB|^PQ1,1,0,Y|^PQ1,1,0,Y" },
+        { 0, 10, 1, 25, true, "^PQ20,10,0,Y|^PQ5,5,0,Y" },
+        { 0, 10, 2, 17, false, "^PQ10,10,0,Y|^PQ7,7,0,Y ^XB|^PQ3,3,0,Y|^PQ10,10,0,Y|^PQ4,4,0,Y" },
+        { 0, 10, 1, 20, true, "^PQ20,10,0,Y" },
+        { 0, 9999, 3, 2, false, "^PQ2,2,0,Y ^XB|^PQ2,2,0,Y ^XB|^PQ2,2,0,Y" },
+    };
+    lw_bitmap pages[25];
+    char tails[1024];
+    char label[64];
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const group_case *gc = &cases[c];
+        lw_settings s;
+        lw_settings_init(&s);
+        s.compression = LW_COMPRESSION_HEX;
+        s.pause_every = gc->pause_every;
+        s.cut_every = gc->cut_every;
+        make_pages(pages, gc->pages, -1);
+        job_capture cap;
+        run_job(&cap, &s, 203, 0, -1, gc->copies, gc->collate, pages, gc->pages, false);
+        format_tails(&cap.out, tails, sizeof(tails));
+        snprintf(label, sizeof(label), "Fall %zu", c);
+        g_current = label;
+        CHECK_TEXT(tails, gc->tails);
+        /* Jedes Format enthält den vollständigen Etikettenrumpf. */
+        CHECK_INT(count_occurrences(&cap.out, "^XA\n"), count_occurrences(&cap.out, "^XZ\n"));
+        CHECK_INT(count_occurrences(&cap.out, "^FS\n"), count_occurrences(&cap.out, "^XZ\n"));
+        /* „PAGE“-Meldungen bleiben je Etikett mit der ganzen Menge. */
+        long total = 0;
+        for (int i = 0; i < cap.labels; i++)
+            total += cap.quantities[i];
+        CHECK_INT(total, (long)gc->pages * gc->copies);
+        g_current = "job_groups";
+        lw_buf_free(&cap.out);
+        free_pages(pages, gc->pages);
+    }
+
+    /* ^JUS und Etikettenendbefehle: ^JUS nur im ersten Format, Endbefehle in jedem. */
+    lw_settings s;
+    lw_settings_init(&s);
+    s.compression = LW_COMPRESSION_HEX;
+    s.pause_every = 2;
+    s.save_settings = true;
+    s.label_end_commands = "LE";
+    s.label_end_commands_len = 2;
+    make_pages(pages, 1, -1);
+    job_capture cap;
+    run_job(&cap, &s, 203, 0, -1, 5, true, pages, 1, false);
+    format_tails(&cap.out, tails, sizeof(tails));
+    CHECK_TEXT(tails, "^PQ4,2,0,N ^JUS LE|^PQ1 LE");
+    lw_buf_free(&cap.out);
+    free_pages(pages, 1);
+
+    /* Zurückgehaltener Schluss (Grenze am Seitenende) steht in der Ausgabe erst mit der nächsten
+     * Seite bzw. am Auftragsende – und ein Abbruch beendet ihn als letztes Etikett. */
+    lw_settings_init(&s);
+    s.compression = LW_COMPRESSION_HEX;
+    s.pause_every = 1;
+    make_pages(pages, 2, -1);
+    capture_init(&cap);
+    lw_job_config cfg = { &s, 203, 0, -1, 1, false, false, 0, 0 };
+    lw_job_hooks hooks = { capture_label, NULL, capture_canceled, &cap, NULL, NULL };
+    lw_job job;
+    CHECK(lw_job_init(&job, &cfg, &cap.sink, &hooks));
+    CHECK(lw_job_add_page(&job, &pages[0], 1));
+    CHECK_INT(count_occurrences(&cap.out, "^PQ"), 0);
+    CHECK_INT(count_occurrences(&cap.out, "^FS\n"), 1);
+    CHECK(lw_job_add_page(&job, &pages[1], 2));
+    format_tails(&cap.out, tails, sizeof(tails));
+    CHECK_TEXT(tails, "^PQ1,1,0,N");
+    CHECK(lw_job_finish(&job, true));
+    format_tails(&cap.out, tails, sizeof(tails));
+    CHECK_TEXT(tails, "^PQ1,1,0,N|^PQ1");
+    lw_job_free(&job);
+    lw_buf_free(&cap.out);
+    free_pages(pages, 2);
+
+    /* lw_zpl_groups direkt: höchstens drei Formate, Summe = Menge */
+    lw_zpl_group g[3];
+    for (int every = 1; every <= 12; every++) {
+        for (long long printed = 0; printed < 30; printed++) {
+            for (int q = 1; q <= 40; q++) {
+                for (int pause = 0; pause <= 1; pause++) {
+                    int n = lw_zpl_groups(printed, q, every, pause != 0, g);
+                    int sum = 0;
+                    long long pos = printed;
+                    bool ok = n >= 1 && n <= 3;
+                    for (int i = 0; i < n && ok; i++) {
+                        sum += g[i].quantity;
+                        pos += g[i].quantity;
+                        ok = g[i].quantity > 0 && (i == n - 1 || pos % every == 0) &&
+                             (g[i].end != LW_GROUP_DEFERRED || i == n - 1);
+                    }
+                    if (!ok || sum != q) {
+                        CHECK(false);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    CHECK_INT(lw_zpl_groups(5, 99999999, 10, true, g), 3);
+    CHECK_INT(g[0].quantity, 5);
+    CHECK_INT(g[1].quantity, 99999990);
+    CHECK_INT(g[2].quantity, 4);
+}
+
 static bool run_job_lazy(job_capture *cap, const lw_settings *s, int copies, lw_bitmap *pages, int count,
                          bool cancel, bool *begun)
 {
@@ -1859,7 +2031,7 @@ static void test_job_zpl_extended(void)
         "~JA\nS\n~SD08\n~TA-05\n~JSB\n~JC\n! U1 setvar \"media.printmode\" \"linerless cut\"\r\n"
         "^XA^MFF,S^XZ\n^XA^ST11,14,2023,22,13,20,M^XZ\n"
         "^XA\nLS\n^MNM,-7\n^MTD\n^PR4,4,4\n^PW10\n^LL2\n^LH0,0\n^LT20\n^LS-30\n^PON\n^PMN\n"
-        "^FO0,0^GFA,4,4,2,C0400000^FS\n^PQ1,3,0,N\n^JUS\nLE\n^XZ\nE\n";
+        "^FO0,0^GFA,4,4,2,C0400000^FS\n^PQ1\n^JUS\nLE\n^XZ\nE\n";
     CHECK_BYTES(cap.out.data, cap.out.len, expected, sizeof(expected) - 1);
     CHECK_INT(wc.calls, 1);
     CHECK_INT(wc.last_ms, 250);
@@ -1885,7 +2057,7 @@ static void test_job_zpl_extended(void)
         "^JA\n^S,~\n^SD08\n^TA-05\n^JSB\n^JC\n! U1 setvar \"media.printmode\" \"linerless cut\"\r\n"
         "~XA~MFF;S~XZ\n~XA~ST11;14;2023;22;13;20;M~XZ\n"
         "~XA\n^L,S\n~MNM;-7\n~MTD\n~PR4;4;4\n~PW10\n~LL2\n~LH0;0\n~LT20\n~LS-30\n~PON\n~PMN\n"
-        "~FO0;0~GFA;4;4;2;C040,~FS\n~PQ2;3;0;N\n~JUS\n~L,E\n~XZ\nE\n";
+        "~FO0;0~GFA;4;4;2;C040,~FS\n~PQ2\n~JUS\n~L,E\n~XZ\nE\n";
     CHECK_BYTES(cap.out.data, cap.out.len, mapped, sizeof(mapped) - 1);
     lw_buf_free(&cap.out);
 
@@ -1902,7 +2074,7 @@ static void test_job_zpl_extended(void)
     sample_page(&page);
     run_job_clock(&cap, &wc, &s, 0, 1, true, &page, 1, T0, 0);
     CHECK_BUF_STR(cap.out, "^XA\n^MMK\n^MNW\n^PW10\n^LL2\n^LH0,0\n^PON\n^PMN\n^FO0,0^GFA,4,4,2,C0400000^FS\n"
-                           "^PQ1,7,0,Y\n^XZ\n");
+                           "^PQ1,1,0,Y\n^XZ\n");
     CHECK_INT(wc.calls, 0);
     lw_buf_free(&cap.out);
 
@@ -2690,6 +2862,7 @@ static const test_case tests[] = {
     { "job_epl", test_job_epl },
     { "job_cpcl", test_job_cpcl },
     { "job_copies", test_job_copies },
+    { "job_groups", test_job_groups },
     { "job_cancel_early", test_job_cancel_early },
     { "job_preprocess", test_job_preprocess },
     { "parse_new_values", test_parse_new_values },

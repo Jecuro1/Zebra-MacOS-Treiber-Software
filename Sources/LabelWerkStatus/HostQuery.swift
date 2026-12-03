@@ -4,7 +4,11 @@ import Foundation
 
 /// Fehlerflags aus `~HQES` (Gruppe 2 in den oberen, Gruppe 1 in den unteren 32 Bit).
 ///
-/// Unbekannte Bits bleiben im ``rawValue`` erhalten.
+/// Bitwerte laut ZPL-II-Handbuch, `~HQ` – Host Query, Tabelle „Error Flags“
+/// (https://docs.zebra.com/us/en/printers/software/zpl-pg/c-zpl-zpl-commands/r-zpl-hq.html).
+/// Die dort mit Fußnote gekennzeichneten Bits gelten nur für Kioskdrucker (KR403); sie stehen in
+/// ``kioskOnly`` und werden vom ``StatusInterpreter`` nur bei Kioskmodellen ausgewertet. Die Bits
+/// 0x400 und 0x800 sind nicht dokumentiert. Unbekannte Bits bleiben im ``rawValue`` erhalten.
 public struct PrinterErrorFlags: OptionSet, Hashable, Sendable, Codable {
     public let rawValue: UInt64
     public init(rawValue: UInt64) { self.rawValue = rawValue }
@@ -24,15 +28,32 @@ public struct PrinterErrorFlags: OptionSet, Hashable, Sendable, Codable {
     public static let printheadDetectionError = PrinterErrorFlags(rawValue: 0x80)
     public static let invalidFirmwareConfig = PrinterErrorFlags(rawValue: 0x100)
     public static let printheadThermistorOpen = PrinterErrorFlags(rawValue: 0x200)
-    /// Kiosk: Papierweg konnte nicht freigeräumt werden (Erweiterung, Bit 0x400).
-    public static let clearPaperPathFailed = PrinterErrorFlags(rawValue: 0x400)
-    public static let paperFeedError = PrinterErrorFlags(rawValue: 0x800)
-    public static let presenterNotRunning = PrinterErrorFlags(rawValue: 0x1000)
-    public static let paperJamDuringRetract = PrinterErrorFlags(rawValue: 0x2000)
-    public static let blackMarkNotFound = PrinterErrorFlags(rawValue: 0x4000)
-    public static let blackMarkCalibrateError = PrinterErrorFlags(rawValue: 0x8000)
-    public static let retractTimeout = PrinterErrorFlags(rawValue: 0x10000)
-    public static let paused = PrinterErrorFlags(rawValue: 0x20000)
+    /// Nur Kiosk (KR403): Papierstau beim Rückzug.
+    public static let paperJamDuringRetract = PrinterErrorFlags(rawValue: 0x1000)
+    /// Nur Kiosk (KR403): Präsenter läuft nicht.
+    public static let presenterNotRunning = PrinterErrorFlags(rawValue: 0x2000)
+    /// Nur Kiosk (KR403): Papiervorschubfehler.
+    public static let paperFeedError = PrinterErrorFlags(rawValue: 0x4000)
+    /// Nur Kiosk (KR403): Papierweg konnte nicht freigeräumt werden.
+    public static let clearPaperPathFailed = PrinterErrorFlags(rawValue: 0x8000)
+    /// Drucker pausiert (alle Modelle).
+    public static let paused = PrinterErrorFlags(rawValue: 0x10000)
+    /// Nur Kiosk (KR403): Zeitüberschreitung beim Rückzug.
+    public static let retractTimeout = PrinterErrorFlags(rawValue: 0x20000)
+    /// Nur Kiosk (KR403): Kalibrierung der schwarzen Markierung fehlgeschlagen.
+    public static let blackMarkCalibrateError = PrinterErrorFlags(rawValue: 0x40000)
+    /// Nur Kiosk (KR403): Schwarze Markierung nicht gefunden.
+    public static let blackMarkNotFound = PrinterErrorFlags(rawValue: 0x80000)
+
+    /// Bits, die laut Handbuch nur Kioskdrucker (KR403) melden.
+    public static let kioskOnly: PrinterErrorFlags = [
+        .paperJamDuringRetract, .presenterNotRunning, .paperFeedError, .clearPaperPathFailed,
+        .retractTimeout, .blackMarkCalibrateError, .blackMarkNotFound,
+    ]
+
+    /// Ohne die Kiosk-Bits (``kioskOnly``): so wertet der ``StatusInterpreter`` die Flags bei
+    /// Druckern aus, die keine Kioskdrucker sind.
+    public var withoutKioskOnly: PrinterErrorFlags { subtracting(Self.kioskOnly) }
 
     /// Gruppe 1 (untere 32 Bit).
     public var group1: UInt32 { UInt32(truncatingIfNeeded: rawValue) }
@@ -51,14 +72,14 @@ public struct PrinterErrorFlags: OptionSet, Hashable, Sendable, Codable {
         (.printheadDetectionError, "Druckkopf nicht erkannt"),
         (.invalidFirmwareConfig, "Ungültige Firmware-Konfiguration"),
         (.printheadThermistorOpen, "Druckkopf-Thermistor unterbrochen"),
-        (.clearPaperPathFailed, "Papierweg nicht freigeräumt"),
-        (.paperFeedError, "Papiervorschubfehler"),
-        (.presenterNotRunning, "Präsenter läuft nicht"),
         (.paperJamDuringRetract, "Papierstau beim Rückzug"),
-        (.blackMarkNotFound, "Schwarze Markierung nicht gefunden"),
-        (.blackMarkCalibrateError, "Kalibrierung der schwarzen Markierung fehlgeschlagen"),
-        (.retractTimeout, "Zeitüberschreitung beim Rückzug"),
+        (.presenterNotRunning, "Präsenter läuft nicht"),
+        (.paperFeedError, "Papiervorschubfehler"),
+        (.clearPaperPathFailed, "Papierweg nicht freigeräumt"),
         (.paused, "Pausiert"),
+        (.retractTimeout, "Zeitüberschreitung beim Rückzug"),
+        (.blackMarkCalibrateError, "Kalibrierung der schwarzen Markierung fehlgeschlagen"),
+        (.blackMarkNotFound, "Schwarze Markierung nicht gefunden"),
     ]
 
     /// Alle Bits, deren Bedeutung bekannt ist (Vereinigung von ``known``).

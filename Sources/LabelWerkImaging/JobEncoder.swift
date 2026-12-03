@@ -29,6 +29,9 @@ import LabelWerkCore
 /// einmal mit Menge `copies` gesendet. Bei `collate == true` und mehreren Seiten wird die
 /// gesamte Seitenfolge `copies`-mal wiederholt, jeweils mit Menge 1.
 ///
+/// Pausieren/Schneiden alle N (nur ZPL) zählen über den ganzen Auftrag: Ein Etikett kann dafür auf
+/// bis zu drei Formate verteilt werden (``ZPLGroups``).
+///
 /// Echtzeituhr (`^ST`, nur ZPL): Die Zeit liefert ``now`` (Standard: Systemzeit), umgerechnet in
 /// ``timeZone`` (Standard: aktuelle Zeitzone) und auf ganze Sekunden abgerundet; Etikett k
 /// (0-basiert) sieht zusätzlich k · ``timeStepSeconds`` (Standard 0). Tests und
@@ -275,6 +278,10 @@ public struct JobEncoder: Sendable {
         // Grafikfelder je Seite nur einmal kodieren (Sortierung wiederholt Seiten).
         var fields = [String?](repeating: nil, count: pages.count)
         var isFirstLabel = true
+        // Pausieren/Schneiden alle N zählt über den ganzen Auftrag (``ZPLGroups``).
+        let every = s.pauseEvery > 0 ? s.pauseEvery : s.cutEvery
+        let lastIndex = sequence.pageCount * sequence.repetitions - 1
+        var printed = 0
         for (labelIndex, item) in sequence.enumerated() {
             let page = pages[item.page]
             let payload: String
@@ -287,6 +294,7 @@ public struct JobEncoder: Sendable {
                 fields[item.page] = payload
             }
             if let line = clock.beforeLabel(labelIndex) { out.line(line) }
+            let bodyStart = out.data.count
             out.line(z.format("XA"))
             if !s.labelStartCommands.isEmpty { out.line(s.labelStartCommands) }
             if let code = s.printMode?.mmCode { out.line(z.format("MM", code)) }
@@ -310,18 +318,20 @@ public struct JobEncoder: Sendable {
             out.line(z.format("FO", "0", "0")
                      + z.format("GF", "A", total, total, String(page.bytesPerRow), payload)
                      + z.format("FS"))
-            let quantity = String(item.quantity)
-            if s.pauseEvery > 0 {
-                out.line(z.format("PQ", quantity, String(s.pauseEvery), "0", "N"))
-            } else if s.cutEvery > 0 {
-                out.line(z.format("PQ", quantity, String(s.cutEvery), "0", "Y"))
-            } else {
-                out.line(z.format("PQ", quantity))
+            let body = out.data.subdata(in: bodyStart..<out.data.count)
+            let formats = every > 0
+                ? ZPLGroups.formats(printed: printed, quantity: item.quantity, every: every,
+                                    pause: s.pauseEvery > 0, last: labelIndex == lastIndex)
+                : [ZPLGroups.Format(quantity: item.quantity, group: 0, end: .plain)]
+            printed += item.quantity
+            for (index, format) in formats.enumerated() {
+                if index > 0 { out.raw(body) }   // jedes Format mit vollständigem Etikettenrumpf
+                for line in ZPLGroups.lines(format, dialect: z) { out.line(line) }
+                if isFirstLabel && s.saveToPrinter { out.line(z.format("JU", "S")) }
+                if !s.labelEndCommands.isEmpty { out.line(s.labelEndCommands) }
+                out.line(z.format("XZ"))
+                isFirstLabel = false
             }
-            if isFirstLabel && s.saveToPrinter { out.line(z.format("JU", "S")) }
-            if !s.labelEndCommands.isEmpty { out.line(s.labelEndCommands) }
-            out.line(z.format("XZ"))
-            isFirstLabel = false
         }
         if !s.endCommands.isEmpty { out.line(s.endCommands) }
         return out.data
