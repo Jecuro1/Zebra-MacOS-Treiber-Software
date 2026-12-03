@@ -50,6 +50,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -464,6 +465,77 @@ def test_user_pause_is_not_overridden(ctx: Context) -> None:
         assert_ok(run)
         assert_exactly_once(printer, job)
         check(printer.resumes == 0, "~PS bei einer gewollten Pause gesendet")
+    finally:
+        printer.close()
+
+
+def pause_job(groups: Sequence[Tuple[str, int, str]]) -> bytes:
+    """ZPL wie vom Filter mit „Pausieren alle N“: je Eintrag (Kennung, Menge, Rest von ^PQ)."""
+    parts = ["~SD15\n~TA010\n~JSN\n"]
+    for name, quantity, rest in groups:
+        parts.append(f"^XA\n^PW832\n^LL609\n^FO0,0^GFA,2,2,1,0F0F^FS\n^FO10,10^FD{name}^FS\n"
+                     f"^PQ{quantity}{rest}\n^XZ\n")
+    return "".join(parts).encode("latin-1")
+
+
+def press_pause_when_paused(printer: FakeZebra, presses: int, delay: float = 0.4,
+                            timeout: float = 20) -> threading.Thread:
+    """Bediener: drückt nach jeder gewollten Pause (^PQ) nach `delay` Sekunden die Pause-Taste."""
+    def operator() -> None:
+        deadline = time.monotonic() + timeout
+        done = 0
+        while done < presses and time.monotonic() < deadline:
+            with printer.lock:
+                paused = printer.paused
+            if paused:
+                time.sleep(delay)
+                printer.press_pause_button()
+                done += 1
+            time.sleep(0.01)
+    thread = threading.Thread(target=operator, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_programmed_pause(ctx: Context) -> None:
+    """Pausieren alle 10 (Filterausgabe für 25 Etiketten: ^PQ20,10,0,N + ^PQ5): Der Drucker pausiert
+    nach Etikett 10 und 20; das Backend wartet mit „Drucker pausiert …“, sendet kein ~PS, druckt nichts
+    nach und setzt nach der Pause-Taste fort."""
+    printer = FakeZebra(print_time=0.01)
+    try:
+        operator = press_pause_when_paused(printer, presses=2)
+        run = ctx.run(printer, pause_job([("A", 20, ",10,0,N"), ("B", 5, "")]))
+        operator.join(5)
+        assert_ok(run)
+        assert_exactly_once(printer, [("A", 20), ("B", 5)])
+        check(printer.programmed_pauses == [10, 20], f"Pausen nach {printer.programmed_pauses}, erwartet [10, 20]")
+        check(printer.button_presses == 2, f"{printer.button_presses} Tastendrücke")
+        check(printer.resumes == 0, "~PS bei einer gewollten Pause gesendet")
+        check(not printer.paused, "Drucker am Ende noch pausiert (Pause nach dem letzten Etikett)")
+        assert_states(run, "other-warning")
+        infos = run.lines("INFO")
+        check(any(line.startswith("Drucker pausiert – zum Fortsetzen die Pause-Taste am Drucker drücken")
+                  for line in infos), f"INFO „Drucker pausiert …“ fehlt: {infos}")
+        check("Etikett 25 von 25" in infos, f"Fortschritt fehlt: {infos}")
+        printing = [f for f in printer.formats_received if "^FD" in f]
+        check(len(printing) == 2, f"{len(printing)} druckende Formate statt 2 (Nachdruck?)")
+    finally:
+        printer.close()
+
+
+def test_programmed_pause_per_label_formats(ctx: Context) -> None:
+    """Je Etikett ein Format (mehrseitiges Dokument): ^PQ1,1,0,N nur bei Etikett 10 und 20, sonst ^PQ1."""
+    printer = FakeZebra(print_time=0.01)
+    try:
+        operator = press_pause_when_paused(printer, presses=2, delay=0.2)
+        groups = [(f"L{i:03d}", 1, ",1,0,N" if i in (10, 20) else "") for i in range(1, 26)]
+        run = ctx.run(printer, pause_job(groups))
+        operator.join(5)
+        assert_ok(run)
+        assert_exactly_once(printer, [(name, 1) for name, _, _ in groups])
+        check(printer.programmed_pauses == [10, 20], f"Pausen nach {printer.programmed_pauses}, erwartet [10, 20]")
+        check(printer.resumes == 0, "~PS bei einer gewollten Pause gesendet")
+        assert_states(run, "other-warning")
     finally:
         printer.close()
 
@@ -943,7 +1015,9 @@ TESTS: List[Tuple[str, Callable[[Context], None], bool]] = [
     ("paper_out", fault_case("paper", "media-empty-error", "Kein Papier"), True),
     ("ribbon_out", fault_case("ribbon", "marker-supply-empty-error", "Farbband leer"), False),
     ("head_open", fault_case("head", "cover-open-error", "Druckkopf offen"), False),
-    ("pause", fault_case("pause", "other-warning", "Drucker angehalten"), False),
+    ("pause", fault_case("pause", "other-warning", "Drucker pausiert"), False),
+    ("programmed_pause_every_10", test_programmed_pause, True),
+    ("programmed_pause_per_label_formats", test_programmed_pause_per_label_formats, False),
     ("quantity_batches", test_quantity_batches, False),
     ("power_cycle", test_power_cycle, True),
     ("cancel", test_cancel, True),

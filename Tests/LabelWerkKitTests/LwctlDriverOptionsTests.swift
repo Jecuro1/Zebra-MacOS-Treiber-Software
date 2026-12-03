@@ -40,7 +40,7 @@ struct LwctlDriverOptionsTests {
         try writeImage(directory)
         let result = try await CLIRunner.run([
             "encode", "a.pgm", "a.pgm", "--no-layout", "--compression", "hex", "--copies", "2", "-o", "out.zpl",
-            "--rotation", "270", "--tracking", "blackMark", "--mark-offset", "-12", "--pause-every", "5",
+            "--rotation", "270", "--tracking", "blackMark", "--mark-offset", "-12", "--pause-every", "3",
             "--print-mode", "linerlessDelayedCut", "--control-chars", "printer", "--format-prefix", "$",
             "--control-prefix", "35", "--delimiter", ";", "--rtc", "everyMinute", "--cancel-before", "--cancel-delay", "0",
             "--label-start-commands", "^FX a", "--label-end-commands", "^FX b", "--power-up-action", "S",
@@ -52,7 +52,7 @@ struct LwctlDriverOptionsTests {
         let image = try PNMCodec.decode(Data(contentsOf: directory.appendingPathComponent("a.pgm")))
         let settings = PrintSettings(darkness: 9, tracking: .blackMark, printMode: .linerlessDelayedCut, compression: .hex,
                                      startCommands: "~JR", endCommands: "~PS", rotation: .r270, markOffset: -12,
-                                     pauseEvery: 5,
+                                     pauseEvery: 3,
                                      controlCharacters: ControlCharacters(formatPrefix: 0x24, controlPrefix: 0x23, delimiter: 0x3B),
                                      rtcUpdate: .everyMinute, cancelJobsBeforePrint: true, cancelDelayMs: 0,
                                      labelStartCommands: "^FX a", labelEndCommands: "^FX b",
@@ -68,7 +68,9 @@ struct LwctlDriverOptionsTests {
         #expect(text.contains("$XA$ST11;14;2023;22;14;50;M$XZ\n"))
         #expect(text.hasPrefix("#JA\n~JR\n#SD09\n! U1 setvar \"media.printmode\" \"linerless delayed cut\"\r\n$XA$MFS;N$XZ\n"))
         #expect(text.contains("$XA\n^FX a\n$MNM;-12\n$PW3\n$LL4\n"), "270°: 4 × 3 → 3 × 4, kein ^MM")
-        #expect(text.contains("$PQ1;5;0;N\n^FX b\n$XZ\n"))
+        // 4 Etiketten, Pause alle 3 (auftragsweit): nur nach dem dritten
+        #expect(text.components(separatedBy: "$PQ1;1;0;N\n^FX b\n$XZ\n").count == 2)
+        #expect(text.contains("$PQ1\n^FX b\n$XZ\n"))
     }
 
     @Test("encode: genaue Ausgabe mit Drehung, Stopp am letzten Element, Steuerzeichen standard")

@@ -317,7 +317,7 @@ struct JobEncoderDriverOptionsTests {
         $POI
         $PMY
         $FO0;0$GFA;6;6;2;C,0040FFC0$FS
-        $PQ1;3;0;Y
+        $PQ1;1;0;Y
         $JUS
         ^FX,~ Ende
         $XZ

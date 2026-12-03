@@ -368,7 +368,8 @@ static const struct {
       "Druckkopf offen – Druckkopf schließen. Der Druck geht danach automatisch weiter." },
     /* Nicht „paused“: cupsd hielte damit die ganze Warteschlange an (cupsdSetPrinterReasons). */
     { LWB_REASON_PAUSED, "other-warning",
-      "Drucker angehalten (Pause) – Pause-Taste am Drucker drücken. Der Druck geht danach automatisch weiter." },
+      "Drucker pausiert – zum Fortsetzen die Pause-Taste am Drucker drücken. Der Druck geht danach "
+      "automatisch weiter." },
 };
 #define REASON_COUNT (sizeof(REASONS) / sizeof(REASONS[0]))
 

@@ -11,6 +11,10 @@ Ein TCP-Server (Rohdatenport) mit dem Verhalten, auf das sich das Backend verlä
 * Nicht druckende Formate (Einstellungen wie ``^JZY``, ``^HW``, ``^ID``) bearbeitet er erst nach
   ``process_delay`` Sekunden und nur, solange kein Fehler und keine Pause vorliegt; bis dahin zählen
   sie als „Formate im Empfangspuffer“.
+* ``^PQq,p,r,o`` mit ``p`` > 0 und ``o`` ≠ ``Y`` (ZPL-Handbuch, ^PQ): Der Drucker pausiert nach je ``p``
+  Etiketten des Formats und am Ende seiner Menge (gewollte Pause, „Pausieren alle N“) – bis zur
+  Pause-Taste (``press_pause_button``) oder ``~PS``. ``programmed_pauses`` zählt mit (Zahl der bis dahin
+  gedruckten Etiketten).
 * ``~JA`` löscht Empfangspuffer (auch noch nicht bearbeitete Formate davor) und laufenden Auftrag.
 * ``~DG`` speichert eine Grafik (``R:`` = RAM, beim Aus- und Einschalten weg), ``^HW`` meldet die
   Dateiliste wie ein Zebra (STX, „- DIR …“, „*R:NAME  größe“, „bytes free“, ETX; mit
@@ -64,6 +68,8 @@ class Fault:
 class Batch:
     label: str
     remaining: int
+    pause_every: int = 0         # ^PQq,p,0,N: Pause nach je p Etiketten und am Formatende
+    done: int = 0
 
 
 @dataclass
@@ -109,6 +115,8 @@ class FakeZebra:
         self.cancels = 0
         self.resumes = 0
         self.power_cycles = 0
+        self.programmed_pauses: List[int] = []
+        self.button_presses = 0
         self._down_until = 0.0
         self._client: Optional[socket.socket] = None
         self._stop = threading.Event()
@@ -163,6 +171,12 @@ class FakeZebra:
         self._clear(Fault(after_labels=0, kind="none", power_cycle=True))
 
     # --- Netzwerk --------------------------------------------------------------------------
+
+    def press_pause_button(self) -> None:
+        """Pause-Taste am Drucker: hebt eine Pause auf (wie ~PS, aber ohne Befehl)."""
+        with self.lock:
+            self.button_presses += 1
+            self.paused = False
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
@@ -343,10 +357,14 @@ class FakeZebra:
             if jz:
                 self.reprint = jz.group(1).upper() == "Y"
             quantity = 1
-            pq = re.search(fp + r"PQ(\d+)(?:" + d + r"|" + fp + r"|\s|$)", text)
+            pause_every = 0
+            pq = re.search(fp + r"PQ(\d+)(?:" + d + r"(\d*)(?:" + d + r"(\d*)(?:" + d + r"([YNyn]?))?)?)?"
+                           + r"(?=" + fp + r"|\s|$)", text)
             if pq:
                 quantity = max(1, int(pq.group(1)))
-            self.queue.append(Batch(label.group(1) if label else "graphic", quantity))
+                if pq.group(2) and (pq.group(4) or "N").upper() != "Y":
+                    pause_every = int(pq.group(2))
+            self.queue.append(Batch(label.group(1) if label else "graphic", quantity, pause_every))
             outstanding = len(self.queue) + (1 if self.batch else 0)
             self.max_outstanding = max(self.max_outstanding, outstanding)
 
@@ -405,8 +423,13 @@ class FakeZebra:
                     continue   # abgebrochen (~JA) oder Fehler
                 self.printed.append(batch.label)
                 batch.remaining -= 1
+                batch.done += 1
                 if batch.remaining <= 0:
                     self.batch = None
+                if batch.pause_every > 0 and (batch.done % batch.pause_every == 0 or batch.remaining <= 0):
+                    # ^PQ…,p,0,N: gewollte Pause nach je p Etiketten und am Ende der Formatmenge.
+                    self.paused = True
+                    self.programmed_pauses.append(len(self.printed))
                 # Rolle endet genau nach diesem Etikett: Fehler im selben Schritt (~HS sieht nie
                 # „fertig“ ohne den Fehler).
                 end_fault = self._due_fault(at_end=True)
