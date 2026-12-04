@@ -329,6 +329,31 @@ struct VirtualPrinterEngineTests {
         }
     }
 
+    @Test("Testhalt: das Exemplar nach N bleibt in Arbeit (Restetiketten gemeldet), bis Freigabe bzw. Neustart")
+    func printHold() async throws {
+        let printer = try await KitTestSupport.makePrinter()
+        await printer.setPrintTime(.milliseconds(5))
+        await printer.holdPrinting(atLogCount: 2)
+        _ = try await KitTestSupport.exchange(printer, "^XA^FO0,0^FDA^FS^PQ5^XZ")
+        #expect(await Paced.waitUntil { await printer.printLog.count == 2 })
+        try await Task.sleep(for: .milliseconds(30))   // gehalten: nichts weiter
+        #expect(await printer.printLog.count == 2)
+        let held = try HostStatusParser.parse(Data(try await KitTestSupport.exchange(printer, "~HS").utf8))
+        #expect(held.labelsRemainingInBatch == 3)
+        #expect(!held.paused && held.formatsInReceiveBuffer == 0)
+        await printer.releasePrintHold()
+        #expect(await Paced.waitUntil { await printer.printLog == Array(repeating: "A", count: 5) })
+
+        // Ein Neustart hebt den Halt auf: Danach druckt der Drucker wieder durch.
+        await printer.clearPrintLog()
+        await printer.holdPrinting(atLogCount: 1)
+        _ = try await KitTestSupport.exchange(printer, "^XA^FO0,0^FDB^FS^PQ3^XZ")
+        #expect(await Paced.waitUntil { await printer.printLog.count == 1 })
+        await printer.restartDevice()
+        _ = try await KitTestSupport.exchange(printer, "^XA^FO0,0^FDC^FS^PQ2^XZ")
+        #expect(await Paced.waitUntil { await printer.printLog == ["B", "C", "C"] })
+    }
+
     @Test("Simulationsvariable print_time_ms")
     func printTimeVariable() async throws {
         let printer = try await KitTestSupport.makePrinter()
@@ -580,6 +605,9 @@ struct PacedJobSenderTests {
         let printer = try await KitTestSupport.makePrinter()
         await printer.setPrintTime(.milliseconds(60))
         await printer.setReprintAfterError(false)
+        // Das 3. Exemplar bleibt in Arbeit, bis der Neustart kommt – kein Wettlauf zwischen Druckwerk,
+        // Sender und Test (vorher: feste Wartezeit, auf langsamen CI-Rechnern 3 statt 2 gedruckt).
+        await printer.holdPrinting(atLogCount: 2)
         let flaky = FlakyConnection(printer: printer)
         let client = await KitTestSupport.makeClient(flaky)
         let log = EventLog()
@@ -587,10 +615,11 @@ struct PacedJobSenderTests {
             try await PacedJobSender(client: client, options: Paced.options)
                 .send(Paced.job(labels: 1, quantity: 5, prefix: "P"), onEvent: log.append)
         }
-        #expect(await Paced.waitUntil { await printer.printLog.count >= 2 })
-        try await Task.sleep(for: .milliseconds(25))   // der Sender hat „3 Restexemplare“ gesehen
+        // Der Sender hat „2 gedruckt, 3 Restexemplare“ gesehen.
+        #expect(await Paced.waitUntil(10) { (log.progress.last ?? 0) >= 2 })
+        #expect(await printer.printLog.count == 2)
         await flaky.breakConnection()
-        await printer.restartDevice()
+        await printer.restartDevice()   // hebt auch den Halt auf
         _ = try await job.value
         #expect(log.contains { $0 == .resending(labels: 3) })
         #expect(await printer.printLog == Array(repeating: "P1", count: 5))
@@ -602,6 +631,7 @@ struct PacedJobSenderTests {
         let printer = try await KitTestSupport.makePrinter()
         await printer.setPrintTime(.milliseconds(40))
         await printer.setReprintAfterError(false)
+        await printer.holdPrinting(atLogCount: 6)   // das 7. Exemplar bleibt bis zum Neustart in Arbeit
         let flaky = FlakyConnection(printer: printer)
         let client = await KitTestSupport.makeClient(flaky)
         let log = EventLog()
@@ -609,27 +639,19 @@ struct PacedJobSenderTests {
         let job = Task {
             try await PacedJobSender(client: client, options: Paced.options).send(data, onEvent: log.append)
         }
-        #expect(await Paced.waitUntil { await printer.printLog.count >= 6 })
-        try await Task.sleep(for: .milliseconds(15))
+        // Der Sender hat „6 gedruckt, 14 Restexemplare“ gesehen.
+        #expect(await Paced.waitUntil(10) { (log.progress.last ?? 0) >= 6 })
+        #expect(await printer.printLog.count == 6)
         await flaky.breakConnection()
         await printer.restartDevice()
         _ = try await job.value
         #expect(await printer.printLog == Array(repeating: "P1", count: 20))
-        let remaining = try #require(log.events.compactMap { event -> Int? in
-            if case .resending(let labels) = event { return labels } else { return nil }
-        }.first)
-        let done = 20 - remaining
+        #expect(log.contains { $0 == .resending(labels: 14) })
+        // 6 fertig: zuerst 4 bis zur Pausengrenze bei 10, dann die übrigen 10 mit p = 10.
         let received = String(decoding: await printer.receivedData, as: UTF8.self)
-        if done % 10 == 0 {
-            #expect(received.contains("^PQ\(remaining),10,0,N"))
-        } else {
-            let first = min(remaining, 10 - done % 10)
-            #expect(received.contains("^PQ\(first),\(first),0,N"), "erster Teil bis zur Grenze fehlt (\(remaining) übrig)")
-            if remaining > first {
-                #expect(received.contains("^PQ\(remaining - first),10,0,N"), "Rest mit p = 10 fehlt")
-            }
-            #expect(!received.contains("^PQ\(remaining),10,0,N"), "Rest ungeteilt gesendet – Pause verschoben")
-        }
+        #expect(received.contains("^PQ4,4,0,N"), "erster Teil bis zur Grenze fehlt")
+        #expect(received.contains("^PQ10,10,0,N"), "Rest mit p = 10 fehlt")
+        #expect(!received.contains("^PQ14,10,0,N"), "Rest ungeteilt gesendet – Pause verschoben")
     }
 
     @Test("Drucker ohne ^HW-Antwort: nach einem Abbruch nichts wiederholen, sondern melden")
@@ -1231,8 +1253,21 @@ struct PacedJobLookaheadTests {
     }
 
     /// Vorbereitungszeit eines Formats im virtuellen Drucker (``VirtualPrinter/setRenderTime(_:)``): länger
-    /// als der Abfrageabstand (5 ms), kürzer als ``PacedJobOptions/idleConfirmInterval`` der Tests (30 ms).
+    /// als der Abfrageabstand (5 ms), viel kürzer als ``PacedJobOptions/idleConfirmInterval`` (siehe
+    /// ``lookaheadOptions(render:)``).
     static let renderTime: Duration = .milliseconds(15)
+
+    /// Optionen der Fälle mit Vorbereitungszeit: Der Sender darf ein Format, das der Drucker gerade
+    /// vorbereitet (weder im Puffer noch mit Restetiketten), nicht für fertig halten – das setzt voraus,
+    /// dass die Vorbereitung kürzer als ``PacedJobOptions/idleConfirmInterval`` ist. Mit 30 ms (``Paced/options``)
+    /// reichte das nicht: Im vollen, parallelen Testlauf weckte der überlastete Thread-Pool das Druckwerk
+    /// des virtuellen Druckers erst nach mehr als 30 ms wieder auf, der Sender zählte A (6 Etiketten) als
+    /// gedruckt, bevor eins gedruckt war (ein Neustart danach verlor sie). Deshalb hier mit großem Abstand.
+    private func lookaheadOptions(render: Bool) -> PacedJobOptions {
+        var options = Paced.options
+        if render { options.idleConfirmInterval = .milliseconds(500) }
+        return options
+    }
 
     @Test("25 Formate mit je einem Etikett: durchgedruckt, ein Vorschub an die Abreißkante (am Ende)",
           arguments: [false, true])
@@ -1240,7 +1275,7 @@ struct PacedJobLookaheadTests {
         let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(30))
         if render { await printer.setRenderTime(Self.renderTime) }
         let log = EventLog()
-        let result = try await PacedJobSender(client: client, options: Paced.options)
+        let result = try await PacedJobSender(client: client, options: lookaheadOptions(render: render))
             .send(Paced.job(labels: 25), onEvent: log.append)
         #expect(result == PacedJobResult(printed: 25, total: 25, paced: true))
         #expect(await printer.printLog == Paced.expectedLog(labels: 25))
@@ -1266,7 +1301,7 @@ struct PacedJobLookaheadTests {
         let (printer, client) = try await makeTimedPrinter(printTime: .milliseconds(40))
         if render { await printer.setRenderTime(Self.renderTime) }
         await printer.scheduleFault(.mediaOut, afterLabels: 5, clearAfter: .milliseconds(150))
-        var options = Paced.options
+        var options = lookaheadOptions(render: render)
         options.reprintAfterError = 1
         let log = EventLog()
         let result = try await PacedJobSender(client: client, options: options)
@@ -1292,20 +1327,22 @@ struct PacedJobLookaheadTests {
         await printer.setPrintTime(.milliseconds(60))
         if render { await printer.setRenderTime(Self.renderTime) }
         await printer.setReprintAfterError(false)
+        await printer.holdPrinting(atLogCount: 2)   // das 3. A bleibt bis zum Neustart in Arbeit
         let flaky = FlakyConnection(printer: printer)
         let client = await KitTestSupport.makeClient(flaky)
         let log = EventLog()
         let data = Data(("~SD15\n^XA^FO10,10^FDA^FS^PQ6^XZ\n^XA^FO10,10^FDB^FS^PQ3^XZ\n"
                          + "^XA^FO10,10^FDC^FS^PQ1^XZ\n").utf8)
+        let options = lookaheadOptions(render: render)
         let job = Task {
-            try await PacedJobSender(client: client, options: Paced.options).send(data, onEvent: log.append)
+            try await PacedJobSender(client: client, options: options).send(data, onEvent: log.append)
         }
-        #expect(await Paced.waitUntil {
-            let printed = await printer.printLog.count
+        // Der Sender hat „2 gedruckt, 4 Restexemplare“ gesehen, B wartet im Puffer.
+        #expect(await Paced.waitUntil(10) {
             let waiting = await printer.maxWaitingFormats
-            return printed >= 2 && waiting >= 1
+            return (log.progress.last ?? 0) >= 2 && waiting >= 1
         })
-        try await Task.sleep(for: .milliseconds(15))   // der Sender hat „4 Restexemplare“ gesehen
+        #expect(await printer.printLog.count == 2)
         await flaky.breakConnection()
         await printer.restartDevice()
         let result = try await job.value
@@ -1376,14 +1413,20 @@ struct PacedJobLookaheadTests {
         await printer.setPrintTime(.milliseconds(40))
         await printer.setReprintAfterError(false)
         await printer.setCountsWaitingFormats(false)
+        await printer.holdPrinting(atLogCount: 4)   // ein 5. Etikett bleibt bis zum Neustart in Arbeit
         let flaky = FlakyConnection(printer: printer)
         let client = await KitTestSupport.makeClient(flaky)
+        let log = EventLog()
         let job = Task {
-            try await PacedJobSender(client: client, options: Paced.options).send(Paced.job(labels: 8), onEvent: { _ in })
+            try await PacedJobSender(client: client, options: Paced.options).send(Paced.job(labels: 8), onEvent: log.append)
         }
-        // Nach dem ersten Paar ist der Vorauslauf aus (ein Format im Drucker): mitten im 5. Etikett neu starten.
-        #expect(await Paced.waitUntil { await printer.printLog.count >= 4 })
-        try await Task.sleep(for: .milliseconds(20))
+        // Nach dem ersten Paar ist der Vorauslauf aus (ein Format im Drucker): mitten im 5. Etikett neu
+        // starten, nachdem der Sender L4 als fertig gezählt und L5 gesendet hat.
+        #expect(await Paced.waitUntil(10) {
+            let busy = await printer.isPrintingOrQueued
+            return (log.progress.last ?? 0) >= 4 && busy
+        })
+        #expect(await printer.printLog.count == 4)
         await flaky.breakConnection()
         await printer.restartDevice()
         let result = try await job.value

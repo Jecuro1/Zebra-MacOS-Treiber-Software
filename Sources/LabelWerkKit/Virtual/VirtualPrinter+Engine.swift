@@ -94,6 +94,26 @@ extension VirtualPrinter {
         renderTime = duration.flatMap { $0 > .zero ? $0 : nil }
     }
 
+    /// Testhilfe (nur mit Druckzeit): Sobald ``printLog`` `count` Einträge hat, wird kein weiteres
+    /// Exemplar fertig – das laufende bleibt in Arbeit, als bräuchte es beliebig lange (`~HS` meldet es
+    /// weiter unter den Restetiketten; kein Fehler, keine Pause). So lässt sich ein Zustand mitten in
+    /// einer Menge festhalten, bis der Sender ihn gesehen hat, z. B. vor einem Neustart. Der Halt endet
+    /// mit ``releasePrintHold()`` oder einem Neustart (`~JR`, ``restartDevice()``).
+    public func holdPrinting(atLogCount count: Int) {
+        printHoldAt = max(0, count)
+    }
+
+    /// Hebt ``holdPrinting(atLogCount:)`` auf; das laufende Exemplar wird danach fertig.
+    public func releasePrintHold() {
+        printHoldAt = nil
+    }
+
+    /// Hält ``holdPrinting(atLogCount:)`` gerade ein Exemplar fest?
+    var printHeld: Bool {
+        guard let printHoldAt else { return false }
+        return printLogEntries.count >= printHoldAt
+    }
+
     /// `false`: Ein Format, das hinter einem druckenden wartet, zählt nicht unter „Formate im Puffer“
     /// (ein Drucker, der es schon vorbereitet; Testgerät `counts_waiting` des CUPS-Backends).
     public func setCountsWaitingFormats(_ on: Bool) {
@@ -219,6 +239,11 @@ extension VirtualPrinter {
             queued[0].started = true
             try? await Task.sleep(for: printTime)
             if Task.isCancelled { return }
+            while printHeld {
+                // Testhalt: Das Exemplar bleibt in Arbeit (``holdPrinting(atLogCount:)``).
+                try? await Task.sleep(for: .milliseconds(2))
+                if Task.isCancelled { return }
+            }
             guard !queued.isEmpty else { break }
             if hasPrintFault {
                 // Fehler während des Exemplars: Druck unterbrochen.

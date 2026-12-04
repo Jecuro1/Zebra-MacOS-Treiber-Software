@@ -52,6 +52,12 @@ Ein TCP-Server (Rohdatenport) mit dem Verhalten, auf das sich das Backend verlä
 * ``counts_waiting=False``: Ein Format, das hinter einem druckenden wartet, zählt nicht unter „Formate im
   Puffer“ (ein Drucker, der es schon vorbereitet) – das Backend darf dann nie mehr als zwei Formate im
   Drucker haben und muss trotzdem genau zählen.
+* ``hold(at_printed)`` (Testhalt): Sobald so viele Etiketten gedruckt sind, wird keins mehr fertig – das
+  laufende bleibt in Arbeit, als bräuchte es beliebig lange (``~HS`` meldet weiter seine Restetiketten,
+  kein Fehler, keine Pause), bis ``release()`` oder ein Neustart. ``held_status_queries`` zählt die
+  währenddessen beantworteten ``~HS``-Abfragen: Ab zwei hat das Backend mindestens eine Antwort mit
+  dem festgehaltenen Stand ausgewertet (es fragt erst nach dem Auswerten erneut). So prüfen Tests
+  einen Neustart mitten in einer Menge ohne Wettlauf mit festen Wartezeiten.
 
 Aufgezeichnet werden die gedruckten Etiketten (Kennung = Inhalt von ^FD), alle empfangenen Bytes,
 gesehene Steuerbefehle und die höchste Zahl gleichzeitig im Drucker liegender druckender Formate.
@@ -141,6 +147,8 @@ class FakeZebra:
         self.power_cycles = 0
         self.programmed_pauses: List[int] = []
         self.button_presses = 0
+        self.hold_at = -1                     # Testhalt (hold): ab so vielen gedruckten Etiketten
+        self.held_status_queries = 0
         self._down_until = 0.0
         self._client: Optional[socket.socket] = None
         self._stop = threading.Event()
@@ -189,6 +197,20 @@ class FakeZebra:
             except OSError:
                 pass
             client.close()
+
+    def hold(self, at_printed: int) -> None:
+        """Testhalt: Ab `at_printed` gedruckten Etiketten wird keins mehr fertig (bis release/Neustart)."""
+        with self.lock:
+            self.hold_at = max(0, at_printed)
+            self.held_status_queries = 0
+
+    def release(self) -> None:
+        """Hebt den Testhalt auf; das laufende Etikett wird danach fertig."""
+        with self.lock:
+            self.hold_at = -1
+
+    def _held(self) -> bool:
+        return self.hold_at >= 0 and len(self.printed) >= self.hold_at
 
     def power_cycle(self) -> None:
         """Aus- und einschalten (ohne Fehler): Puffer, RAM-Dateien, Verbindung weg."""
@@ -349,6 +371,8 @@ class FakeZebra:
             self.events.append((time.monotonic(), name))
             if name == "HS":
                 self.status_queries += 1
+                if self._held() and self.batch is not None:
+                    self.held_status_queries += 1
                 if self.answer_status:
                     self._send(conn, self._host_status())
             elif name == "JA":
@@ -462,6 +486,8 @@ class FakeZebra:
             with self.lock:
                 if self.batch is not batch or self._blocked():
                     continue   # abgebrochen (~JA) oder Fehler
+                if self._held():
+                    continue   # Testhalt: das Etikett bleibt in Arbeit
                 self.printed.append(batch.label)
                 batch.remaining -= 1
                 batch.done += 1
@@ -514,6 +540,7 @@ class FakeZebra:
         with self.lock:
             if fault.power_cycle:
                 self.power_cycles += 1
+                self.hold_at = -1
                 self.queue.clear()
                 self.pending.clear()
                 self.files = {k: v for k, v in self.files.items() if not k.startswith("R:")}

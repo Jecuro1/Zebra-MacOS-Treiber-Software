@@ -531,6 +531,7 @@ extension VirtualPrinter {
     func restartDevice() {
         restartCount += 1
         paused = false
+        printHoldAt = nil
         cancelAllFormats()
         calibrationTask?.cancel()
         calibrationTask = nil

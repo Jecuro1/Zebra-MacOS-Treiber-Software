@@ -112,6 +112,9 @@ public actor VirtualPrinter: PrinterConnection {
     var printTime: Duration?
     /// Vorbereitung eines Formats nach dem Verlassen des Puffers (``setRenderTime(_:)``).
     var renderTime: Duration?
+    /// Kein Exemplar wird mehr fertig, sobald ``printLog`` so viele Einträge hat
+    /// (``holdPrinting(atLogCount:)``); `nil` = kein Halt.
+    var printHoldAt: Int?
     /// Wartende Formate hinter einem druckenden unter „Formate im Puffer“ zählen
     /// (``setCountsWaitingFormats(_:)``, Standard an).
     var countsWaitingFormats = true

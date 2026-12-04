@@ -738,12 +738,16 @@ def run_power_cycle_two_in_flight(ctx: Context, render: bool) -> None:
     """Neustart, während A (^PQ6) druckt und B (^PQ3) im Puffer wartet: A ab den zuletzt gemeldeten
     Restetiketten, B ganz erneut – jedes Etikett genau einmal."""
     printer = FakeZebra(print_time=0.1, render_time=RENDER_TIME if render else 0.0)
+    printer.hold(2)   # das 3. A bleibt bis zum Neustart in Arbeit
     try:
         job = [("A", 6), ("B", 3), ("C", 1)]
         process, _ = ctx.start(printer, make_job(job))
         check(wait_for(lambda: len(printer.printed) >= 2), "Druck nicht begonnen")
-        check(wait_for(lambda: len(printer.queue) == 1, timeout=2), "B wartete nicht im Puffer")
-        time.sleep(0.04)   # das Backend hat „4 Restetiketten“ gesehen, Etikett 3 läuft
+        check(wait_for(lambda: len(printer.queue) == 1, timeout=5), "B wartete nicht im Puffer")
+        # Das Backend hat „4 Restetiketten“ (und B im Puffer) gesehen, Etikett 3 läuft.
+        check(wait_for(lambda: printer.held_status_queries >= 2 and len(printer.queue) == 1),
+              "Backend fragte während des Halts nicht ab")
+        check(len(printer.printed) == 2, f"gedruckt {printer.printed}")
         printer.power_cycle()
         _, stderr = process.communicate(timeout=30)
         text = stderr.decode("utf-8", errors="replace")
@@ -822,13 +826,14 @@ def test_waiting_format_not_counted(ctx: Context) -> None:
     (DEBUG), schaltet den Vorauslauf für den Auftrag ab und zählt so genau, dass ein Neustart danach
     weder Etiketten auslässt noch doppelt druckt."""
     printer = FakeZebra(print_time=0.1, counts_waiting=False)
+    printer.hold(4)   # das 5. Etikett bleibt bis zum Neustart in Arbeit
     try:
         job = labels(8)
         process, _ = ctx.start(printer, make_job(job))
         check(wait_for(lambda: len(printer.printed) >= 4), "Druck nicht begonnen")
         # Mitten in einem Etikett (das Backend hat es beginnen sehen) aus- und einschalten.
-        check(wait_for(lambda: printer.batch is not None, timeout=3), "kein Etikett in Arbeit")
-        time.sleep(0.04)
+        check(wait_for(lambda: printer.batch is not None and printer.held_status_queries >= 2),
+              "kein Etikett in Arbeit bzw. Backend fragte nicht ab")
         printer.power_cycle()
         _, stderr = process.communicate(timeout=30)
         text = stderr.decode("utf-8", errors="replace")
@@ -943,17 +948,22 @@ def net_drop_case(quantity: int) -> Callable[[Context], None]:
 def test_power_cycle_while_printing(ctx: Context) -> None:
     """Drucker mitten in einer ^PQ-Menge ohne Fehler aus- und eingeschaltet: Rest erneut gesendet."""
     printer = FakeZebra(print_time=0.1)
+    printer.hold(2)   # das 3. A bleibt bis zum Neustart in Arbeit
     try:
         job = [("A", 6), ("B", 1)]
         process, _ = ctx.start(printer, make_job(job))
         check(wait_for(lambda: len(printer.printed) >= 2), "Druck nicht begonnen")
-        time.sleep(0.04)   # das Backend hat „4 Restetiketten“ gesehen, Etikett 3 läuft
+        # Das Backend hat „4 Restetiketten“ gesehen und B (Vorauslauf) gesendet, Etikett 3 läuft.
+        check(wait_for(lambda: printer.held_status_queries >= 2 and len(printer.queue) == 1),
+              "Backend fragte während des Halts nicht ab bzw. B wartete nicht")
+        check(len(printer.printed) == 2, f"gedruckt {printer.printed}")
         printer.power_cycle()
         _, stderr = process.communicate(timeout=30)
         text = stderr.decode("utf-8", errors="replace")
         check(process.returncode == 0, f"Exitcode {process.returncode}\n{text[-2000:]}")
         assert_exactly_once(printer, job)
-        check("erneut gesendet" in text, "Wiederholung nicht gemeldet")
+        check("Drucker wurde neu gestartet – 5 Etikett(en) werden erneut gesendet." in text,
+              f"Wiederholung nicht (mit 4 × A + B) gemeldet:\n{text[-1500:]}")
         check(bytes(printer.received).count(b"~SD15") == 2, "Auftragskopf nach Neustart nicht erneut gesendet")
         check(printer.reprint, "^JZY nach dem Neustart nicht erneut gesetzt")
     finally:
