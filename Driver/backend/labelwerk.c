@@ -29,12 +29,14 @@
  *      während des Wartens liest das Backend weiter (Gesamtzahl „Etikett 3 von 50“, sobald das
  *      Auftragsende gelesen ist). URI-Option lookahead=0: wie früher immer nur ein Format im Drucker;
  *      ebenso für den Rest des Auftrags, wenn der Drucker zwei wartend gesendete Formate nie im Puffer
- *      zeigte, bevor er überhaupt eines dort zeigte (check_waiting_counted). Hat er einmal ein wartendes
- *      Format im Puffer gezeigt, während ein anderes druckte (waiting_counted), gilt ein ungesehenes,
- *      das den Puffer verlassen hat, als begonnen – eine verspätete ~HS-Antwort kostet dann nichts;
- *      nicht aber schon in der ersten Antwort nach seinem Senden (fresh: der Drucker zählt ein gerade
- *      empfangenes Format evtl. erst kurz danach). Bleibt offen, welches der beiden druckt
- *      (lwb_flights_open_pair), rechnen Nachdruck (Punkt 9) und Neustart (Punkt 6) mit beidem.
+ *      zeigte, bevor er überhaupt eines dort zeigte (check_waiting_counted; hat er einmal ein wartendes
+ *      Format im Puffer gezeigt, während ein anderes druckte – waiting_counted –, nie). Ob das ältere von
+ *      zwei Formaten fertig ist, entscheidet nur ein direkter Beleg (ein größerer Rest bzw. das jüngere im
+ *      Puffer gesehen und jetzt mit seiner vollen Menge als Rest, mindestens queued_rest); sonst bleibt
+ *      offen, welches der beiden druckt (lwb_flights_open_pair): kein drittes
+ *      Format, Nachdruck (Punkt 9) und Neustart (Punkt 6) rechnen mit beidem. Eine verspätete ~HS-Antwort
+ *      bzw. ein Drucker, der ein empfangenes Format erst nach einer Weile verbucht, kostet so höchstens
+ *      einen Vorschub, nie Etiketten.
  *   5. Papier leer, Farbband leer (nur Thermotransfer), Druckkopf offen, Pause: CUPS erfährt es
  *      über „STATE: +media-empty-error“ usw. und eine deutsche INFO-Meldung; das Backend fragt alle
  *      2 s nach und setzt fort, sobald der Fehler behoben ist (der Drucker wiederholt das
@@ -365,10 +367,15 @@ typedef struct job {
     lw_buf held;
     lwb_prefixes held_start;
     lwb_prefixes held_after;
+    /* In `held` liegt ein nicht druckendes Format (^XA…^XZ, z. B. ^ST): Es kann selbst unter „Formate im
+     * Puffer“ zählen – das nächste druckende Format belegt dann nicht, dass der Drucker wartende zählt
+     * (with_settings). Zeilenenden oder ~-Befehle allein zählen nicht (wie containsOtherFormats der App). */
+    bool held_formats;
     bool printing_sent;           /* ein druckendes Format ist gesendet */
     bool lookahead;               /* Vorauslauf (URI-Option lookahead=0 schaltet ihn ab) */
     /* Belegt (lwb_flights_update): Der Drucker zählt ein Format, das hinter einem druckenden wartet,
-     * unter „Formate im Puffer“. Gilt für den ganzen Auftrag (auch über Neustarts). */
+     * unter „Formate im Puffer“. Gilt für den ganzen Auftrag (auch über Neustarts); dient nur dazu, den
+     * Vorauslauf nicht abzuschalten (check_waiting_counted), entscheidet aber kein offenes Paar. */
     bool waiting_counted;
     /* Solange das nicht belegt ist: wartend gesendete Formate, die begonnen bzw. fertig waren, ohne je im
      * Puffer gesehen worden zu sein (check_waiting_counted). */
@@ -1013,8 +1020,8 @@ static size_t flight_states(const job *j, lwb_flight_state *states);
  * den Status schon ausgewertet; das unterbrochene Etikett zählt nicht, es wiederholt der Drucker wegen
  * ^JZY; ein Format, das noch im Puffer wartet, zählt nicht). Nachgedruckte Etiketten zählen nicht mit.
  * Bleibt offen, ob noch das ältere von zwei Formaten druckt oder schon das jüngere (lwb_flights_open_pair:
- * ohne Beleg, dass der Drucker wartende Formate zählt, sieht ein Drucker, der das nicht tut, genauso aus
- * wie eine verspätete Antwort), nur die Etiketten nachdrucken, die in beiden Fällen zu den letzten
+ * ohne direkten Beleg sieht ein Drucker, der das jüngere noch nicht zählt bzw. schon vorbereitet, genauso
+ * aus wie eine verspätete Antwort), nur die Etiketten nachdrucken, die in beiden Fällen zu den letzten
  * gehören (lwb_reprint_certain) – nie ein falsches – und warnen.
  */
 static void note_reprint(job *j, int kind, const lwb_host_status *status)
@@ -1254,7 +1261,7 @@ static void resend_free(job *j)
  * (lwb_pq_for_resend). Liefert die Zahl der erneut zu sendenden Etiketten.
  *
  * Blieb zuletzt offen, welches von zwei Formaten druckte (lwb_flights_open_pair, das jüngere nicht gerade
- * erst gesendet – ohne Beleg, dass der Drucker wartende Formate zählt): Druckte schon das jüngere, ist
+ * erst gesendet – kein direkter Beleg, dass es begonnen hat): Druckte schon das jüngere, ist
  * das ältere fertig, es erneut zu senden druckte es doppelt; druckte noch das ältere, fehlen sein Rest und
  * die Etiketten des jüngeren. Erneut gesendet wird nur, was in beiden Fällen fehlt (vom jüngeren so viele,
  * wie der Rest meldete), der Rest ist nicht prüfbar: WARNING „nachzählen“ (labels_uncertain).
@@ -1468,8 +1475,10 @@ static int resume_after_reconnect(job *j, int verdict, const lwb_host_status *st
             bool shown = status->formats_in_buffer > 0 ||
                          (written_count == 1 ? status->labels_remaining > 0
                                              : status->labels_remaining > j->flights[0].st.remaining);
-            if (status->formats_in_buffer > 0)
+            if (status->formats_in_buffer > 0) {
                 last->st.queued = true;
+                last->st.queued_rest = status->labels_remaining;
+            }
             if (!shown) {
                 last->st.unconfirmed = true;
                 message("WARNING", "Verbindung zum Drucker unterbrochen – ob das zuletzt gesendete Format "
@@ -1503,8 +1512,10 @@ static int resume_after_reconnect(job *j, int verdict, const lwb_host_status *st
     if (arrived) {
         tail->written = true;
         tail->st.fresh = true;
-        if (status->formats_in_buffer > 0)
+        if (status->formats_in_buffer > 0) {
             tail->st.queued = true;
+            tail->st.queued_rest = status->labels_remaining;
+        }
         j->prefixes = tail->after;
         return 0;
     }
@@ -1638,6 +1649,7 @@ static int flush_held(job *j)
         return rc;
     lw_buf data = j->held;
     lw_buf_init(&j->held);
+    j->held_formats = false;
     rc = send_raw_paced(j, data.data, data.len, j->held_after);
     lw_buf_free(&data);
     return rc;
@@ -1679,6 +1691,7 @@ static int launch(job *j, flight *f, bool from_resend, bool *launched)
     f->st.remaining = f->st.quantity;
     f->st.started = false;
     f->st.queued = false;
+    f->st.queued_rest = 0;
     f->st.fresh = false;
     f->st.idle_seen = 0;
     f->st.unconfirmed = false;
@@ -1994,7 +2007,7 @@ static int send_format_paced(job *j, lwb_prefixes start, lwb_prefixes after, lon
     for (;;) {
         int rc = ready_for_next(j, WAIT_NEXT);
         /* Nicht druckende Formate davor zählen evtl. selbst im Puffer: kein Beleg für waiting_counted. */
-        f.st.with_settings = f.st.with_settings || j->held.len > 0;
+        f.st.with_settings = f.st.with_settings || j->held_formats;
         if (rc == 0)
             rc = flush_held(j);
         if (rc != 0) {
@@ -2015,10 +2028,11 @@ static int send_format_paced(job *j, lwb_prefixes start, lwb_prefixes after, lon
 /*
  * Rohdaten bzw. ein nicht druckendes Format: vor dem ersten druckenden Format sofort senden (Kopf,
  * Einstellungen), danach zurückhalten und mit dem nächsten druckenden Format senden (flush_held) –
- * so liegt zwischen den Formaten im Drucker nichts, was „Formate im Puffer“ mitzählt. -2 = Abbruch,
- * -3 = aufgegeben bzw. zu wenig Speicher.
+ * so liegt zwischen den Formaten im Drucker nichts, was „Formate im Puffer“ mitzählt. `format` = ein nicht
+ * druckendes Format (held_formats). -2 = Abbruch, -3 = aufgegeben bzw. zu wenig Speicher.
  */
-static int send_or_hold_raw(job *j, const uint8_t *data, size_t len, lwb_prefixes start, lwb_prefixes after)
+static int send_or_hold_raw(job *j, const uint8_t *data, size_t len, lwb_prefixes start, lwb_prefixes after,
+                            bool format)
 {
     if (!j->printing_sent)
         return send_raw_paced(j, data, len, after);
@@ -2030,6 +2044,7 @@ static int send_or_hold_raw(job *j, const uint8_t *data, size_t len, lwb_prefixe
         return -3;
     }
     j->held_after = after;
+    j->held_formats = j->held_formats || format;
     return 0;
 }
 
@@ -2433,7 +2448,7 @@ int main(int argc, char *argv[])
                             if (rc == 0 && copy == 0)
                                 labels_seen += info.quantity;
                         } else {
-                            rc = send_or_hold_raw(&j, data, seg, start, after);
+                            rc = send_or_hold_raw(&j, data, seg, start, after, true);
                         }
                     } else {
                         if (!j.prologue_closed && copy == 0) {
@@ -2442,7 +2457,7 @@ int main(int argc, char *argv[])
                                 j.prologue_prefixes = after;
                             }
                         }
-                        rc = send_or_hold_raw(&j, data, seg, start, after);
+                        rc = send_or_hold_raw(&j, data, seg, start, after, false);
                     }
                     if (rc == -2)
                         { result = finish_cancelled(&j); goto done; }

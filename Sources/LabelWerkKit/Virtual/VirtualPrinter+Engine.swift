@@ -103,7 +103,14 @@ extension VirtualPrinter {
     /// mit ``releasePrintHold()`` oder einem Neustart (`~JR`, ``restartDevice()``).
     public func holdPrinting(atLogCount count: Int) {
         printHoldAt = max(0, count)
+        heldStatusQueryCount = 0
     }
+
+    /// `~HS`-Abfragen, die eintrafen, während ``holdPrinting(atLogCount:)`` ein Exemplar festhielt (wie
+    /// `held_status_queries` im Testgerät des CUPS-Backends). Der Sender fragt erst nach dem Auswerten der
+    /// vorigen Antwort erneut: Ab drei hat er mindestens zwei Antworten mit dem festgehaltenen Stand
+    /// ausgewertet – ein Test wartet darauf statt auf eine feste Zeit.
+    public var heldStatusQueries: Int { heldStatusQueryCount }
 
     /// Hebt ``holdPrinting(atLogCount:)`` auf; das laufende Exemplar wird danach fertig.
     public func releasePrintHold() {
@@ -176,9 +183,11 @@ extension VirtualPrinter {
     /// Testhilfe „rechtzeitig versorgt“ (nur mit Druckzeit): Ein Exemplar wird erst fertig, wenn seit seinem
     /// Druckbeginn mindestens `count` `~HS`-Abfragen angekommen sind (höchstens 3 s zusätzlich; 0 = aus).
     /// Der Sender fragt erst nach dem Auswerten der vorigen Antwort erneut – mit 2 hat er eine Antwort, die
-    /// das Exemplar druckend zeigt, ausgewertet und das nächste Format davor gesendet. Ein Vorschub an die
-    /// Abreißkante kommt dann nur noch daher, dass der Sender ein Format zurückhält, nie von einem
-    /// überlasteten Thread-Pool im parallelen Testlauf (wie `min_queries` im Testgerät des CUPS-Backends).
+    /// das Exemplar druckend zeigt, ausgewertet und das nächste Format davor gesendet. Wartet ein Format,
+    /// außerdem erst, wenn eine Abfrage angekommen ist, nachdem es im Puffer zählt (``setCountLag(_:)``):
+    /// Deren Antwort zeigt es wartend, bevor das ältere fertig ist. Ein Vorschub an die Abreißkante kommt dann
+    /// nur noch daher, dass der Sender ein Format zurückhält, nie von einem überlasteten Thread-Pool im
+    /// parallelen Testlauf (wie `min_queries` im Testgerät des CUPS-Backends).
     public func requireStatusQueries(perLabel count: Int) {
         statusQueriesPerLabel = max(0, count)
     }
@@ -188,6 +197,12 @@ extension VirtualPrinter {
     /// evtl. noch nicht (Testgerät `count_lag` des CUPS-Backends). `nil` = sofort.
     public func setCountLag(_ lag: Duration?) {
         countLag = lag.flatMap { $0 > .zero ? $0 : nil }
+    }
+
+    /// Wie ``setCountLag(_:)``, nur für das nächste Format mit dem Etikett `record` (Eintrag in ``printLog``),
+    /// z. B. so lang, dass es bis zu einem Neustart nie zählt (wie `count_lag_for` im Testgerät).
+    public func setCountLag(_ lag: Duration, forLabel record: String) {
+        countLagByRecord[record] = lag
     }
 
     /// `false`: Ein Format, das hinter einem druckenden wartet, zählt nicht unter „Formate im Puffer“
@@ -326,8 +341,8 @@ extension VirtualPrinter {
             if statusQueriesPerLabel > 0 {
                 // Testhilfe: erst fertig, wenn der Sender das Exemplar druckend sehen konnte.
                 let deadline = ContinuousClock.now + .seconds(3)
-                while labelStatusQueries < statusQueriesPerLabel, ContinuousClock.now < deadline,
-                      !queued.isEmpty, !hasPrintFault {
+                while !waitingFormatSeen || labelStatusQueries < statusQueriesPerLabel,
+                      ContinuousClock.now < deadline, !queued.isEmpty, !hasPrintFault {
                     try? await Task.sleep(for: .milliseconds(1))
                     if Task.isCancelled { return }
                 }
@@ -347,6 +362,15 @@ extension VirtualPrinter {
             printNextCopy()
         }
         engineTask = nil
+    }
+
+    /// Konnte der Sender das wartende Format (hinter dem druckenden) schon im Puffer gezählt sehen? Erst eine
+    /// Abfrage, die ankam, nachdem es zählt (``setCountLag(_:)``); während einer verspäteten Antwort
+    /// (``delayStatusReply(afterLabel:atMost:)``) ist die Abfrage schon da – dann nicht warten.
+    private var waitingFormatSeen: Bool {
+        guard queued.count > 1, !queued[1].started, !lateStatusHeld else { return true }
+        guard let lastStatusQueryAt else { return false }
+        return lastStatusQueryAt >= queued[1].countedAt
     }
 
     /// Fehler, die ein laufendes Exemplar unterbrechen (eine Pause gehört nicht dazu).

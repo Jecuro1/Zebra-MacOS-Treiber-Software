@@ -150,6 +150,8 @@ extension VirtualPrinter {
         switch command {
         case "HS":
             labelStatusQueries += 1
+            lastStatusQueryAt = .now
+            if printHeld, !queued.isEmpty { heldStatusQueryCount += 1 }
             // Testhalt: ggf. erst beim Druckbeginn eines Formats antworten (mit dem Stand von dann).
             if !holdStatusReply() { respond(hostStatus().responseText) }
         case "HI": respond(hostIdentification().responseText + "\r\n")
@@ -463,7 +465,8 @@ extension VirtualPrinter {
         if let limit = lateStatus.removeValue(forKey: entry) { lateStatusTarget = (entry, limit) }
         queued.append(QueuedFormat(label: label, remaining: max(1, label.quantity),
                                    record: entry, pauseEvery: pauseEvery,
-                                   countedAt: ContinuousClock.now + (countLag ?? .zero)))
+                                   countedAt: ContinuousClock.now
+                                       + (countLagByRecord.removeValue(forKey: entry) ?? countLag ?? .zero)))
         if queued.contains(where: { $0.started || $0.preparing }) {
             maxWaitingCount = max(maxWaitingCount, queued.filter { !$0.started && !$0.preparing }.count)
         }

@@ -1025,6 +1025,7 @@ size_t lwb_flights_update(lwb_flight_state *flights, size_t count, const lwb_hos
             t->idle_seen = 0;
             if (rem > 0) {
                 h->remaining = clamp_remaining(rem, h->quantity);
+                t->queued_rest = rem;
                 /* Wartet, während das ältere druckt: Der Drucker zählt wartende Formate. */
                 if (waiting_counted != NULL && !t->with_settings)
                     *waiting_counted = true;
@@ -1032,22 +1033,29 @@ size_t lwb_flights_update(lwb_flight_state *flights, size_t count, const lwb_hos
                 done = 1;
             }
         } else if (rem > 0) {
-            /* Das jüngere hat begonnen und das ältere ist fertig – sicher, wenn das jüngere im Puffer
-             * gesehen wurde (und ihn jetzt verlassen hat), der Rest größer als der des älteren ist oder
-             * belegt ist, dass der Drucker wartende Formate zählt (dann hat es den Puffer verlassen; die
-             * Antwort kam erst, als das ältere schon fertig war) – Letzteres nicht in der ersten Antwort
-             * nach dem Senden (`fresh`: der Drucker zählt ein gerade empfangenes Format evtl. erst eine
-             * Antwort später; die nächste entscheidet). Sonst bleibt offen, ob noch das ältere druckt (das
-             * jüngere evtl. nicht gezählt, z. B. weil der Drucker es schon vorbereitet) – warten; der
-             * Aufrufer sendet nichts Drittes. */
-            bool counted = waiting_counted != NULL && *waiting_counted && !t->unconfirmed && !t->fresh;
-            if (t->queued || rem > h->remaining || counted) {
+            /* Das jüngere hat begonnen und das ältere ist fertig – nur auf direkten Beleg: Der Rest ist größer
+             * als der zuletzt dem älteren zugerechnete (Restetiketten eines Formats werden nie mehr – also hat
+             * ein neues begonnen, und das kann nur das jüngere sein), oder das jüngere wurde im Puffer gesehen,
+             * hat ihn jetzt verlassen und der Rest ist seine volle Menge, mindestens der Rest des älteren, als
+             * es zuletzt wartete (`queued_rest`). Letzteres schließt einen Drucker aus, der ein wartendes
+             * Format an einer Etikettengrenze des älteren schon vorbereitet (aus dem Puffer nimmt), während
+             * das ältere weiterdruckt: Dessen Rest ist dann kleiner als `queued_rest`. Sonst bleibt offen, ob
+             * noch das ältere druckt (das jüngere evtl. noch nicht gezählt – verzögert verbucht – bzw. schon
+             * vorbereitet) oder schon das jüngere (eine verspätete Antwort): warten; der Aufrufer sendet
+             * nichts Drittes. Auch der Beleg, dass der Drucker wartende Formate zählt (`waiting_counted`),
+             * entscheidet das nicht – ein Drucker, der ein gerade empfangenes Format erst später verbucht, sähe
+             * sonst „fertig“, während das ältere noch druckt (ARCHITECTURE.md §10 „Vorauslauf“). */
+            bool shown = t->queued && rem == t->quantity && rem >= t->queued_rest;
+            if (shown || rem > h->remaining) {
                 done = 1;
                 t->started = true;
                 t->remaining = clamp_remaining(rem, t->quantity);
                 t->idle_seen = 0;
-            } else if (rem > t->quantity) {
-                h->remaining = clamp_remaining(rem, h->quantity);   /* mehr, als das jüngere hat: das ältere */
+            } else {
+                /* Offen: Druckt noch das ältere, ist das sein Rest; druckt schon das jüngere, ist das ältere
+                 * fertig (Rest 0 ≤ rem). Mit rem rechnet das ältere also nie zu viele Etiketten als gedruckt,
+                 * und ein späterer größerer Rest zeigt sicher den Beginn des jüngeren. */
+                h->remaining = clamp_remaining(rem, h->quantity);
             }
         } else {
             /* Kein Rest: das ältere ist fertig. Das jüngere kann ebenfalls fertig sein oder gerade
@@ -1068,7 +1076,7 @@ size_t lwb_flights_update(lwb_flight_state *flights, size_t count, const lwb_hos
 bool lwb_flights_open_pair(const lwb_flight_state *flights, size_t count, const lwb_host_status *status)
 {
     /* Mehr Rest, als das jüngere Etiketten hat: Er gehört sicher zum älteren. */
-    return count >= 2 && flights[0].started && !flights[1].started && !flights[1].queued &&
+    return count >= 2 && flights[0].started && !flights[1].started &&
            status->formats_in_buffer == 0 && status->labels_remaining > 0 &&
            status->labels_remaining <= flights[1].quantity;
 }

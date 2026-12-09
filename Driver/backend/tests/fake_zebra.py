@@ -70,11 +70,23 @@ Ein TCP-Server (Rohdatenport) mit dem Verhalten, auf das sich das Backend verlä
   Druckbeginn mindestens so viele ``~HS``-Abfragen angekommen sind (höchstens ``min_queries_limit``
   Sekunden zusätzlich). Das Backend fragt erst nach dem Auswerten der vorigen Antwort erneut; mit 2 hat es
   also mindestens eine Antwort, die das Etikett druckend zeigt, ausgewertet und das nächste Format davor
-  gesendet, bevor das Etikett endet – ein Vorschub an die Abreißkante kommt dann nur noch daher, dass das
-  Backend das nächste Format zurückhält, nie von einem überlasteten Testrechner.
+  gesendet, bevor das Etikett endet (gezählt ab dem Zeitpunkt, ab dem ``~HS`` das Etikett druckend meldet –
+  nicht erst, wenn das Druckwerk evtl. verspätet aufwacht). Wartet ein Format im Puffer, außerdem erst, wenn
+  eine Abfrage angekommen ist, nachdem es dort zählt (``count_lag``): Ihre Antwort zeigt es wartend, bevor
+  das ältere fertig ist – sonst sähe das Backend bei einem überlasteten Rechner das wartende Format evtl. nie
+  im Puffer. Ein Vorschub an die Abreißkante kommt dann nur noch daher, dass das Backend das nächste Format
+  zurückhält, nie von einem überlasteten Testrechner.
 * ``count_lag``: Ein druckendes Format zählt erst so viele Sekunden nach dem Ankommen unter „Formate im
   Puffer“ (und kann erst dann beginnen) – ein Drucker, der ein gerade empfangenes Format erst kurz danach
-  verbucht (die erste Antwort nach dem Senden sieht es evtl. noch nicht).
+  verbucht (die erste Antwort nach dem Senden sieht es evtl. noch nicht). ``count_lag_for``: je ^FD-Inhalt
+  eine eigene Verzögerung (einmal; z. B. so lang, dass das Format bis zu einem Neustart nie zählt).
+* ``prepares_waiting``: Ein Format, das hinter einem druckenden wartet, zählt im Puffer, bis das druckende
+  ein Etikett beendet und noch weitere hat (^PQ > 1) – dann nimmt der Drucker es heraus (bereitet es vor),
+  während das ältere weiterdruckt. Nicht nach dem ZPL-Handbuch, aber denkbar: „im Puffer gesehen, jetzt
+  nicht mehr“ belegt bei einem solchen Drucker nicht, dass es begonnen hat.
+* ``render_hold`` (Testhalt): Das Format mit diesem ^FD-Inhalt bleibt nach dem Verlassen des Puffers in
+  Vorbereitung (``~HS``: weder Puffer noch Rest), bis der Drucker aus- und eingeschaltet wird – eine
+  Vorbereitung, die länger dauert als jede Bestätigung „zweimal leer“, ohne Wettlauf mit der Uhr.
 
 Aufgezeichnet werden die gedruckten Etiketten (Kennung = Inhalt von ^FD), alle empfangenen Bytes,
 gesehene Steuerbefehle und die höchste Zahl gleichzeitig im Drucker liegender druckender Formate.
@@ -111,6 +123,9 @@ class Batch:
     pause_every: int = 0         # ^PQq,p,0,N: Pause nach je p Etiketten und am Formatende
     done: int = 0
     ready_at: float = 0.0        # vorbereitet (render_time) ab diesem Zeitpunkt
+    begun: bool = False          # das Druckwerk hat ein Etikett davon begonnen (min_queries)
+    label_end: Optional[float] = None   # Ende des vorigen Etiketts (min_queries)
+    prepared: bool = False       # prepares_waiting: an einer Etikettengrenze schon aus dem Puffer genommen
     counted_at: float = 0.0      # zählt im Puffer ab diesem Zeitpunkt (count_lag)
 
 
@@ -138,6 +153,9 @@ class FakeZebra:
     min_queries: int = 0              # ~HS-Abfragen je Etikett, bevor es fertig wird (0 = aus)
     min_queries_limit: float = 3.0
     count_lag: float = 0.0            # Sekunden, bis ein angekommenes Format im Puffer zählt
+    count_lag_for: dict = field(default_factory=dict)   # ^FD-Inhalt → eigene Zählverzögerung (einmal)
+    render_hold: str = ""             # ^FD-Inhalt: bleibt bis zum Neustart in Vorbereitung
+    prepares_waiting: bool = False    # nimmt wartende Formate an einer Etikettengrenze aus dem Puffer
 
     def __post_init__(self) -> None:
         self.lock = threading.RLock()
@@ -175,6 +193,9 @@ class FakeZebra:
         self.late_snapshots: List[tuple] = []  # (Formate im Puffer, Restetiketten) verspäteter Antworten
         self._late_armed: Optional[tuple] = None   # (^FD-Inhalt, längste Verzögerung)
         self.label_queries = 0                      # ~HS seit Beginn des laufenden Etiketts (min_queries)
+        self.query_times: List[float] = []          # Ankunft jeder ~HS-Abfrage (min_queries)
+        self.last_query_at = 0.0                    # Ankunft der letzten ~HS-Abfrage (min_queries, count_lag)
+        self._late_holding = False                  # eine verspätete Antwort wird gerade zurückgehalten
         self._down_until = 0.0
         self._client: Optional[socket.socket] = None
         self._stop = threading.Event()
@@ -399,6 +420,8 @@ class FakeZebra:
             if name == "HS":
                 self.status_queries += 1
                 self.label_queries += 1
+                self.last_query_at = time.monotonic()
+                self.query_times.append(self.last_query_at)
                 if self._held() and self.batch is not None:
                     self.held_status_queries += 1
                 if self.answer_status:
@@ -406,6 +429,7 @@ class FakeZebra:
                         self._send(conn, self._host_status())
                     else:
                         late, self._late_armed = self._late_armed, None
+                        self._late_holding = True
             elif name == "JA":
                 # Löscht auch noch nicht bearbeitete Formate davor (z. B. ein ^XA^JZY^XZ).
                 self.cancels += 1
@@ -430,6 +454,7 @@ class FakeZebra:
                 time.sleep(0.001)
             reply = self._host_status()
             with self.lock:
+                self._late_holding = False
                 fields = reply.split(ETX)
                 self.late_snapshots.append((int(fields[0].split(b",")[4]), int(fields[1].split(b",")[8])))
             self._send(conn, reply)
@@ -437,7 +462,8 @@ class FakeZebra:
     def _host_status(self) -> bytes:
         with self.lock:
             now = time.monotonic()
-            counted = [b for b in self.queue if now >= b.counted_at]   # count_lag: noch nicht verbucht
+            # count_lag: noch nicht verbucht; prepares_waiting: schon aus dem Puffer genommen
+            counted = [b for b in self.queue if now >= b.counted_at and not (self.batch is not None and b.prepared)]
             formats = len(counted) + len(self.pending)
             if not self.counts_waiting and self.batch is not None:
                 formats -= len(counted)      # wartende schon in Vorbereitung, nicht gezählt
@@ -475,7 +501,8 @@ class FakeZebra:
             name = label.group(1) if label else "graphic"
             if name in self.late_status:
                 self._late_armed = (name, self.late_status.pop(name))
-            self.queue.append(Batch(name, quantity, pause_every, counted_at=time.monotonic() + self.count_lag))
+            lag = self.count_lag_for.pop(name, self.count_lag)
+            self.queue.append(Batch(name, quantity, pause_every, counted_at=time.monotonic() + lag))
             outstanding = len(self.queue) + (1 if self.batch else 0)
             self.max_outstanding = max(self.max_outstanding, outstanding)
             if self.batch is not None:
@@ -521,17 +548,29 @@ class FakeZebra:
                         and time.monotonic() >= self.queue[0].counted_at):
                     self.batch = self.queue.pop(0)
                     self.batch.ready_at = time.monotonic() + self.render_time
+                    if self.render_hold and self.batch.label == self.render_hold:
+                        self.batch.ready_at = float("inf")   # Testhalt: bis zum Neustart in Vorbereitung
                 batch = self.batch
                 blocked = self._blocked()
             if batch is None or blocked:
                 time.sleep(0.005)
                 continue
             if time.monotonic() < batch.ready_at:
-                time.sleep(batch.ready_at - time.monotonic())
+                time.sleep(max(0.0, min(batch.ready_at - time.monotonic(), 0.005)))
                 continue
-            # Ein Etikett drucken (Fehler kann mitten im Etikett eintreten).
+            # Ein Etikett drucken (Fehler kann mitten im Etikett eintreten). min_queries zählt die Abfragen ab
+            # dem Zeitpunkt, ab dem ~HS es druckend meldet – nicht erst, wenn dieser Thread (evtl. verspätet)
+            # aufwacht: beim ersten Etikett eines Formats ab ready_at, danach ab dem Ende des vorigen, nach
+            # einem behobenen Fehler ab jetzt.
             with self.lock:
-                self.label_queries = 0
+                now = time.monotonic()
+                if batch.label_end is not None:
+                    since = batch.label_end
+                else:
+                    since = now if batch.begun else min(batch.ready_at, now)
+                batch.begun = True
+                batch.label_end = None
+                self.label_queries = sum(1 for at in self.query_times if at >= since)
             fault = self._due_fault()
             if fault is not None:
                 time.sleep(self.print_time / 2)
@@ -543,7 +582,13 @@ class FakeZebra:
                 deadline = time.monotonic() + self.min_queries_limit
                 while time.monotonic() < deadline and not self._stop.is_set():
                     with self.lock:
-                        if self.label_queries >= self.min_queries or self.batch is not batch or self._blocked():
+                        if self.batch is not batch or self._blocked():
+                            break
+                        # Ein wartendes Format: erst, wenn eine Abfrage es gezählt sehen konnte (nicht
+                        # während einer verspäteten Antwort – deren Abfrage ist schon da).
+                        seen = (not self.queue or self._late_holding
+                                or self.last_query_at >= self.queue[0].counted_at)
+                        if self.label_queries >= self.min_queries and seen:
                             break
                     time.sleep(0.001)
             with self.lock:
@@ -554,6 +599,10 @@ class FakeZebra:
                 self.printed.append(batch.label)
                 batch.remaining -= 1
                 batch.done += 1
+                batch.label_end = time.monotonic()
+                if self.prepares_waiting and batch.remaining > 0:
+                    for waiting in self.queue:
+                        waiting.prepared = waiting.prepared or batch.label_end >= waiting.counted_at
                 if batch.remaining <= 0:
                     self.batch = None
                     if not self.queue:
@@ -605,6 +654,7 @@ class FakeZebra:
             if fault.power_cycle:
                 self.power_cycles += 1
                 self.hold_at = -1
+                self.render_hold = ""
                 self.queue.clear()
                 self.pending.clear()
                 self.files = {k: v for k, v in self.files.items() if not k.startswith("R:")}

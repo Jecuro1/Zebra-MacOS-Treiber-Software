@@ -303,7 +303,7 @@ extension PrinterSession {
 
         let (events, continuation) = AsyncStream<PacedJobEvent>.makeStream()
         let consumer = Task { @MainActor [weak self] in
-            for await event in events { self?.handlePrintJobEvent(event) }
+            for await event in events { self?.handlePrintJobEvent(event, quiet: quiet) }
         }
         var failure: String?
         var reachedPrinter = false
@@ -364,7 +364,7 @@ extension PrinterSession {
         return .failed(message: message, printed: job.printed, total: job.total)
     }
 
-    private func handlePrintJobEvent(_ event: PacedJobEvent) {
+    private func handlePrintJobEvent(_ event: PacedJobEvent, quiet: Bool) {
         guard var job = printJob else { return }
         let previousReason = job.waiting
         switch event {
@@ -400,6 +400,14 @@ extension PrinterSession {
             job.reprintCompleted = completed
             job.reprintSelection = Set(labels)
             job.reprintCause = cause
+        case .reprintUncertain(let labels, _):
+            // Offen, welches von zwei Formaten beim Fehler druckte: Der Vorschlag enthält nur die sicher
+            // zuletzt fertigen Etiketten (wie die WARNING des CUPS-Backends) – bitte prüfen.
+            if !quiet {
+                app?.toast(tr("Bitte prüfen"),
+                           message: tr("Offen, ob bis zu %d weitere(s) Etikett(en) vor dem Fehler schon fertig war(en) – zum Nachdruck vorgeschlagen sind nur die sicher zuletzt gedruckten. Bitte prüfen, ob eines fehlt.", labels),
+                           style: .warning)
+            }
         case .reprinting(let index, let total):
             job.reprinting = PrintJobProgress.ReprintStep(index: index, total: total)
         case .reprinted(let labels):

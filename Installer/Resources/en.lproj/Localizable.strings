@@ -3199,6 +3199,8 @@
 "Druckauftrag läuft" = "Print job running";
 "Bitte nachzählen" = "Please count";
 "Druck abgebrochen" = "Printing cancelled";
+"Bitte prüfen" = "Please check";
+"Offen, ob bis zu %d weitere(s) Etikett(en) vor dem Fehler schon fertig war(en) – zum Nachdruck vorgeschlagen sind nur die sicher zuletzt gedruckten. Bitte prüfen, ob eines fehlt." = "Unclear whether up to %d more label(s) had already finished before the error – only the labels certainly printed last are suggested for reprinting. Please check whether one is missing.";
 "%@: Druck angehalten" = "%@: Printing paused";
 
 /* MARK: Model/PrinterSession.swift */

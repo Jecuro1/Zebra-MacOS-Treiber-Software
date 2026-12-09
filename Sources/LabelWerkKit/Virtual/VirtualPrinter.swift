@@ -133,8 +133,14 @@ public actor VirtualPrinter: PrinterConnection {
     var statusQueriesPerLabel = 0
     /// `~HS`-Abfragen seit dem Druckbeginn des laufenden Exemplars.
     var labelStatusQueries = 0
+    /// Ankunft der letzten `~HS`-Abfrage (``requireStatusQueries(perLabel:)`` mit wartendem Format).
+    var lastStatusQueryAt: ContinuousClock.Instant?
+    /// `~HS`-Abfragen, während ``holdPrinting(atLogCount:)`` ein Exemplar festhält (``heldStatusQueries``).
+    var heldStatusQueryCount = 0
     /// Ein gerade empfangenes Format zählt erst nach dieser Zeit im Puffer (``setCountLag(_:)``).
     var countLag: Duration?
+    /// Eigene Zählverzögerung je Eintrag in ``printLog`` (einmal, ``setCountLag(_:forLabel:)``).
+    var countLagByRecord: [String: Duration] = [:]
     /// Gedruckte Exemplare (``printLog``-Zählung) bei jedem Vorschub an die Abreißkante
     /// (``tearOffAdvances``).
     var advanceLog: [Int] = []

@@ -182,6 +182,12 @@ public enum PacedJobEvent: Sendable, Hashable {
     /// `completed`: bis zum Fehler fertige Etiketten (alle davon sind wählbar); `cause`: ``PacedJobWaitReason/mediaOut``
     /// oder ``PacedJobWaitReason/ribbonOut`` (für „Nachdruck 1 von 2 (Farbbandende)“).
     case reprintSuggested(labels: [Int], completed: Int, cause: PacedJobWaitReason)
+    /// Beim Papier-/Farbbandfehler blieb offen, ob bis zu `labels` weitere Etiketten schon fertig waren: Zwei
+    /// Formate lagen im Drucker, und keine Antwort zeigte, welches druckte (``PacedFlightState/openPair(_:status:)``).
+    /// Das folgende ``reprintSuggested(labels:completed:cause:)`` enthält dann nur die sicher zuletzt fertigen
+    /// Etiketten (`completed` zählt nur sie) – bitte prüfen, ob eines fehlt (wie die WARNING „offen, ob …
+    /// bitte prüfen“ des CUPS-Backends, `note_reprint`).
+    case reprintUncertain(labels: Int, cause: PacedJobWaitReason)
     /// Nachdruck läuft: Etikett `index` von `total` (z. B. „Nachdruck 1 von 2 (Etikettenende)“).
     case reprinting(index: Int, total: Int)
     /// Nachdruck fertig (`labels` Etiketten); danach geht der Auftrag weiter.
@@ -371,9 +377,11 @@ public struct PacedJobSender: Sendable {
 /// `~HS` meldet `formats in receive buffer` (empfangene, noch nicht begonnene Formate) und
 /// `labels remaining in batch` (Rest der Menge, die gerade gedruckt wird). Ein Format verlässt den
 /// Puffer, wenn es zu drucken beginnt. Ein gerade gesendetes Format ist evtl. noch nicht gezählt
-/// (``fresh``); eines, das nie als druckend gesehen wurde, gilt erst nach zwei „leer“-Antworten im
-/// Abstand von mindestens ``PacedJobOptions/idleConfirmInterval`` als fertig (dazwischen kann der Drucker
-/// es vorbereiten).
+/// (``fresh``; manche Drucker verbuchen es erst nach einer Weile); eines, das nie als druckend gesehen
+/// wurde, gilt erst nach zwei „leer“-Antworten im Abstand von mindestens
+/// ``PacedJobOptions/idleConfirmInterval`` als fertig (dazwischen kann der Drucker es vorbereiten). Ob von
+/// zwei Formaten das ältere fertig ist, entscheidet nur ein direkter Beleg – sonst bleibt das Paar offen
+/// (``openPair(_:status:)``): kein drittes Format, Nachdruck und Neustart rechnen mit beidem.
 struct PacedFlightState: Sendable, Hashable {
     /// Höchstzahl der Formate im Drucker (eins druckt, eins wartet).
     static let lookahead = 2
@@ -385,6 +393,8 @@ struct PacedFlightState: Sendable, Hashable {
     var started = false
     /// Wurde im Puffer gezählt.
     var queued = false
+    /// Rest des älteren in der letzten Antwort, die dieses (hinter ihm) im Puffer zeigte (`queued_rest`).
+    var queuedRest = 0
     /// Gerade gesendet, noch keine Antwort ausgewertet.
     var fresh = true
     /// Antworten in Folge „nicht im Puffer, kein Rest“, ohne dass es begonnen hat, und die erste davon.
@@ -420,17 +430,17 @@ struct PacedFlightState: Sendable, Hashable {
         return apply(&flights, status: status, now: now, idleConfirm: idleConfirm, waitingCounted: &counted)
     }
 
-    /// Wie ``apply(_:status:now:idleConfirm:)`` mit dem, was über den Drucker bekannt ist
+    /// Wie ``apply(_:status:now:idleConfirm:)``; erkennt zusätzlich, was über den Drucker belegt ist
     /// (`lwb_flights_update`): `waitingCounted` = er zählt ein Format, das hinter einem druckenden wartet,
     /// unter „Formate im Puffer“ (wie das ZPL-Handbuch es beschreibt). Belegt ist das, wenn eine Antwort das
-    /// jüngere im Puffer zeigt, während das ältere druckt (Puffer > 0, Rest > 0), und mit dem jüngeren nichts
-    /// gesendet wurde, was selbst im Puffer zählen könnte (``withSettings``) – dann wird es gesetzt. Ist es
-    /// belegt, entscheidet das den sonst offenen Fall (Puffer leer, Rest > 0, das jüngere nie im Puffer
-    /// gesehen): Es hat den Puffer verlassen, also begonnen; das ältere ist fertig (die Antwort kam erst
-    /// danach). Nicht in der ersten Antwort nach dem Senden des jüngeren (``fresh``: der Drucker zählt ein
-    /// gerade empfangenes Format evtl. erst eine Antwort später – das hieße sonst „fertig“, während das
-    /// ältere noch druckt; die nächste Antwort entscheidet) und nicht für ein jüngeres, dessen Ankommen nach
-    /// einem Verbindungsabbruch keine Antwort zeigte (``unconfirmed``).
+    /// jüngere im Puffer zeigt, während das ältere druckt (Puffer > 0, Rest > 0), und mit dem jüngeren kein
+    /// nicht druckendes Format gesendet wurde, das selbst im Puffer zählen könnte (``withSettings``) – dann
+    /// wird es gesetzt. Es dient nur dazu, den Vorauslauf nicht abzuschalten, entscheidet aber bewusst nicht den
+    /// offenen Fall (Puffer leer, Rest > 0, das jüngere nie im Puffer gesehen, Rest ≤ dem des älteren): Ein
+    /// Drucker, der ein gerade empfangenes Format erst nach einer Weile verbucht (länger als eine Abfrage),
+    /// zeigt dasselbe, während das ältere noch druckt – und ein einzelner falscher Beleg wirkte sonst für den
+    /// ganzen Auftrag (drittes Format im Drucker, falscher Nachdruck, beim Neustart fehlende Etiketten ohne
+    /// Hinweis). Ohne direkten Beleg kostet eine verspätete Antwort höchstens einen Vorschub.
     static func apply(_ flights: inout [PacedFlightState], status: HostStatus, now: ContinuousClock.Instant,
                       idleConfirm: Duration, waitingCounted: inout Bool) -> Int {
         guard !flights.isEmpty else { return 0 }
@@ -463,24 +473,32 @@ struct PacedFlightState: Sendable, Hashable {
                 flights[1].idleSeen = 0
                 if remaining > 0 {
                     flights[0].remaining = min(remaining, flights[0].quantity)
+                    flights[1].queuedRest = remaining
                     // Wartet, während das ältere druckt: Der Drucker zählt wartende Formate.
                     if !flights[1].withSettings { waitingCounted = true }
                 } else {
                     done = 1
                 }
             } else if remaining > 0 {
-                // Das jüngere hat begonnen, das ältere ist fertig – sicher, wenn das jüngere im Puffer
-                // gesehen wurde, der Rest größer als der des älteren ist oder belegt ist, dass der Drucker
-                // wartende Formate zählt (die Antwort kam erst, als das ältere fertig war; nicht in der
-                // ersten Antwort nach dem Senden – ``fresh``); sonst offen lassen (nichts Drittes senden).
-                let counted = waitingCounted && !flights[1].unconfirmed && !flights[1].fresh
-                if flights[1].queued || remaining > flights[0].remaining || counted {
+                // Das jüngere hat begonnen, das ältere ist fertig – nur auf direkten Beleg: Der Rest ist größer
+                // als der zuletzt dem älteren zugerechnete (ein Rest wächst nie – ein größerer gehört einem neuen
+                // Format, also dem jüngeren), oder das jüngere wurde im Puffer gesehen, hat ihn verlassen, und der
+                // Rest ist seine volle Menge, mindestens der Rest des älteren, als es zuletzt wartete
+                // (``queuedRest``) – so nicht bei einem Drucker, der ein wartendes Format an einer
+                // Etikettengrenze des älteren schon vorbereitet (dessen Rest ist dann kleiner). Sonst offen lassen
+                // (nichts Drittes senden): Das jüngere ist evtl. noch nicht verbucht bzw. schon vorbereitet, oder
+                // die Antwort kam verspätet – auch der Beleg ``waitingCounted`` entscheidet das nicht.
+                let shown = flights[1].queued && remaining == flights[1].quantity
+                    && remaining >= flights[1].queuedRest
+                if shown || remaining > flights[0].remaining {
                     done = 1
                     flights[1].started = true
                     flights[1].remaining = min(remaining, flights[1].quantity)
                     flights[1].idleSeen = 0
-                } else if remaining > flights[1].quantity {
-                    // Mehr, als das jüngere hat: der Rest des älteren.
+                } else {
+                    // Offen: Druckt noch das ältere, ist das sein Rest; druckt schon das jüngere, ist das
+                    // ältere fertig. Mit diesem Rest zählt das ältere also nie zu viele Etiketten als gedruckt,
+                    // und ein späterer größerer Rest zeigt sicher den Beginn des jüngeren.
                     flights[0].remaining = min(remaining, flights[0].quantity)
                 }
             } else {
@@ -496,13 +514,14 @@ struct PacedFlightState: Sendable, Hashable {
         return done
     }
 
-    /// Bleibt der offene Fall (`lwb_flights_open_pair`): zwei Formate, das ältere begonnen, das jüngere weder
-    /// begonnen noch im Puffer gesehen, Puffer leer, 0 < Rest ≤ Menge des jüngeren – druckt noch das ältere
-    /// (mit diesem Rest) oder schon das jüngere? Ohne Beleg, dass der Drucker wartende Formate zählt, sieht
-    /// ein Drucker, der das nicht tut, genauso aus wie eine verspätete Antwort; beim Nachdruck und nach einem
-    /// Neustart rechnet der Sender dann mit beidem (``certainReprint(low:high:setting:)``).
+    /// Bleibt der offene Fall (`lwb_flights_open_pair`): zwei Formate, das ältere begonnen, das jüngere nicht
+    /// (``apply`` sah keinen direkten Beleg – es war evtl. im Puffer, aber ein Rest, der nicht seine volle Menge
+    /// ist, kann auch noch dem älteren gehören), Puffer leer, 0 < Rest ≤ Menge des jüngeren – druckt noch das
+    /// ältere (mit diesem Rest) oder schon das jüngere? Ein Drucker, der das jüngere (noch) nicht zählt bzw. schon
+    /// vorbereitet, sieht genauso aus wie eine verspätete Antwort; beim Nachdruck und nach einem Neustart rechnet
+    /// der Sender dann mit beidem (``certainReprint(low:high:setting:)``).
     static func openPair(_ flights: [PacedFlightState], status: HostStatus) -> Bool {
-        flights.count >= 2 && flights[0].started && !flights[1].started && !flights[1].queued
+        flights.count >= 2 && flights[0].started && !flights[1].started
             && status.formatsInReceiveBuffer == 0 && status.labelsRemainingInBatch > 0
             && status.labelsRemainingInBatch <= flights[1].quantity
     }
@@ -578,7 +597,8 @@ private final class PacedJobRun {
     /// offenbar nicht im Puffer zählt – ``checkWaitingCounted(_:done:)``).
     private lazy var lookahead = options.lookahead
     /// Belegt: Der Drucker zählt ein Format, das hinter einem druckenden wartet, unter „Formate im Puffer“
-    /// (``PacedFlightState/apply(_:status:now:idleConfirm:waitingCounted:)``; für den ganzen Auftrag).
+    /// (``PacedFlightState/apply(_:status:now:idleConfirm:waitingCounted:)``; für den ganzen Auftrag). Dann
+    /// wird der Vorauslauf nie abgeschaltet; ein offenes Paar entscheidet es nicht.
     private var waitingCounted = false
     /// Solange das nicht belegt ist: wartend gesendete Formate, die nie im Puffer gesehen wurden.
     private var unseenWaiting = 0
@@ -1008,7 +1028,8 @@ private final class PacedJobRun {
     /// zu bestätigen; der Drucker steht, weitere Abfragen bestätigen es nach
     /// ``PacedJobOptions/idleConfirmInterval``, etwa wenn die Rolle genau nach einem nie im Puffer gesehenen
     /// Format endete). Bleibt offen, welches von zwei Formaten druckte, nur die Etiketten vorschlagen, die in
-    /// beiden Fällen zu den letzten gehören – nie ein falsches (wie `note_reprint` im CUPS-Backend).
+    /// beiden Fällen zu den letzten gehören – nie ein falsches – und ``PacedJobEvent/reprintUncertain(labels:cause:)``
+    /// melden (wie die WARNING von `note_reprint` im CUPS-Backend).
     private func noteFault(_ reason: PacedJobWaitReason, status: HostStatus, settled: Bool) {
         guard reason.triggersReprint, reprintEpisode == nil else { return }
         guard reprintEnabled else { return }
@@ -1022,6 +1043,10 @@ private final class PacedJobRun {
         let (low, high) = faultPrinted(status)
         let done = min(total, low)
         let count = PacedFlightState.certainReprint(low: low, high: high, setting: options.reprintAfterError)
+        if high > low {
+            // Offen, ob bis zu high − low weitere schon fertig waren: nur die sicheren vorschlagen, bitte prüfen.
+            onEvent(.reprintUncertain(labels: high - low, cause: reason))
+        }
         reprintEpisode = done
         reprintDefault = PacedJobPlan.lastLabels(count, of: done)
         reprintChoice?.select(nil)
@@ -1178,7 +1203,10 @@ private final class PacedJobRun {
                 let shown = first.formatsInReceiveBuffer > 0
                     || (writtenCount == 1 ? first.labelsRemainingInBatch > 0
                                           : first.labelsRemainingInBatch > flights[0].state.remaining)
-                if first.formatsInReceiveBuffer > 0 { flights[last].state.queued = true }
+                if first.formatsInReceiveBuffer > 0 {
+                    flights[last].state.queued = true
+                    flights[last].state.queuedRest = first.labelsRemainingInBatch
+                }
                 if !shown {
                     flights[last].state.unconfirmed = true
                     uncertain += state.quantity
@@ -1206,7 +1234,10 @@ private final class PacedJobRun {
         }
         flights[tailIndex].written = true
         flights[tailIndex].state.fresh = true
-        if arrived && first.formatsInReceiveBuffer > 0 { flights[tailIndex].state.queued = true }
+        if arrived && first.formatsInReceiveBuffer > 0 {
+            flights[tailIndex].state.queued = true
+            flights[tailIndex].state.queuedRest = first.labelsRemainingInBatch
+        }
     }
 
     /// Der Drucker wurde neu gestartet (Puffer weg): Was von den Formaten im Drucker zuletzt als gedruckt

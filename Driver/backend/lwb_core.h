@@ -232,6 +232,7 @@ typedef struct lwb_flight_state {
     long remaining;     /* zuletzt gemeldete Restetiketten (gültig mit `started`) */
     bool started;       /* der Drucker druckt es (bzw. hat es begonnen) */
     bool queued;        /* im Empfangspuffer gesehen („formats in receive buffer“ ≥ 1) */
+    long queued_rest;   /* Rest des älteren in der letzten Antwort, die es (hinter ihm) im Puffer zeigte */
     bool fresh;         /* gesendet, seither noch keine ~HS-Antwort ausgewertet */
     int idle_seen;      /* Antworten in Folge „nicht im Puffer, kein Rest“, ohne dass es begonnen hat */
     long long idle_since; /* Zeitpunkt (ms) der ersten dieser Antworten */
@@ -258,9 +259,14 @@ typedef struct lwb_flight_state {
  * Formate, „labels remaining in batch“ die Restetiketten der laufenden ^PQ-Menge (das unterbrochene
  * Etikett zählt mit). Weil höchstens ein Format wartet, gilt: Formate im Puffer > 0 ⇒ das jüngste
  * wartet, das ältere druckt (Rest > 0) bzw. ist fertig (Rest 0). Puffer leer und Rest > 0 ⇒ das jüngere
- * druckt (das ältere ist fertig), wenn das jüngere im Puffer gesehen wurde oder der Rest größer als der
- * des älteren ist – sonst bleibt es offen (das jüngere evtl. noch nicht gezählt). Ein gerade gesendetes
- * Format zählt der Drucker evtl. erst eine Antwort später (`fresh`); ein Format, das nie als druckend
+ * druckt (das ältere ist fertig) nur auf direkten Beleg: Der Rest ist größer als der zuletzt dem älteren
+ * zugerechnete (ein Rest wächst nie – ein größerer gehört einem neuen Format), oder das jüngere wurde im
+ * Puffer gesehen und der Rest ist seine volle Menge, mindestens der Rest des älteren, als es zuletzt
+ * wartete (`queued_rest`; ein Drucker, der ein wartendes Format an einer Etikettengrenze des älteren schon
+ * vorbereitet, meldet dann weniger). Sonst bleibt es offen (das jüngere evtl. noch nicht gezählt bzw.
+ * eine verspätete Antwort); das ältere rechnet dann mit diesem Rest (nie zu viele Etiketten als
+ * gedruckt). Ein gerade
+ * gesendetes Format zählt der Drucker evtl. erst später (`fresh`); ein Format, das nie als druckend
  * gesehen wurde, gilt erst nach zwei Antworten „Puffer leer, kein Rest“ in Folge, die mindestens
  * `idle_confirm_ms` auseinanderliegen (`now_ms`: Zeitpunkt dieser Antwort), als fertig (`idle_seen`).
  */
@@ -268,33 +274,33 @@ size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host
                          long idle_confirm_ms);
 
 /**
- * Wie lwb_flights_apply, mit dem, was über den Drucker bekannt ist: `*waiting_counted` = er zählt ein
- * Format, das hinter einem druckenden wartet, unter „formats in receive buffer“ (wie das ZPL-Handbuch es
- * beschreibt). Belegt ist das erst, wenn eine Antwort das jüngere Format im Puffer zeigt, während das
- * ältere noch druckt (Puffer > 0, Rest > 0) und mit dem jüngeren nichts anderes gesendet wurde, das
- * selbst im Puffer zählen könnte (`with_settings`) – dann setzt die Funktion `*waiting_counted`. Ein
- * Drucker ändert das nicht; der Aufrufer merkt es sich für den Auftrag.
+ * Wie lwb_flights_apply; zusätzlich erkennt sie, was über den Drucker belegt ist: `*waiting_counted` = er
+ * zählt ein Format, das hinter einem druckenden wartet, unter „formats in receive buffer“ (wie das
+ * ZPL-Handbuch es beschreibt). Belegt ist das, wenn eine Antwort das jüngere Format im Puffer zeigt, während
+ * das ältere noch druckt (Puffer > 0, Rest > 0) und mit dem jüngeren kein nicht druckendes Format gesendet
+ * wurde, das selbst im Puffer zählen könnte (`with_settings`) – dann setzt die Funktion `*waiting_counted`.
+ * Der Aufrufer merkt es sich für den Auftrag (nur, um den Vorauslauf nicht abzuschalten,
+ * check_waiting_counted).
  *
- * Ist es belegt, entscheidet sie den sonst offenen Fall (Puffer leer, Rest > 0, das jüngere nie im
- * Puffer gesehen, Rest ≤ dem des älteren): Das jüngere hat den Puffer verlassen, also begonnen, das
- * ältere ist fertig. So kommt es, wenn eine Antwort erst eintrifft, nachdem das ältere fertig ist (das
- * jüngere wartete nur zwischen zwei Abfragen im Puffer) – nicht in der ersten Antwort nach dem Senden des
- * jüngeren (`fresh`: der Drucker zählt ein gerade empfangenes Format evtl. erst eine Antwort später – das
- * hieße sonst „fertig“, während das ältere noch druckt; die nächste Antwort entscheidet) und nicht für ein
- * jüngeres, dessen Ankommen nach einem Verbindungsabbruch keine Antwort zeigte (`unconfirmed`: nicht im
- * Puffer kann dort auch „nie angekommen“ heißen). Ohne Beleg (`waiting_counted` NULL oder false) bleibt
- * der Fall offen wie bei lwb_flights_apply.
+ * Den offenen Fall (Puffer leer, Rest > 0, das jüngere nie im Puffer gesehen, Rest ≤ dem des älteren)
+ * entscheidet der Beleg bewusst nicht: Ein Drucker, der ein gerade empfangenes Format erst nach einer
+ * Weile verbucht (länger als eine Abfrage), zeigt dasselbe, während das ältere noch druckt, und ein
+ * einzelner falscher Beleg wirkte sonst für den ganzen Auftrag (drittes Format im Drucker, falscher
+ * Nachdruck, beim Neustart fehlende Etiketten ohne Warnung). Ohne direkten Beleg kostet eine verspätete
+ * Antwort höchstens einen Vorschub (ARCHITECTURE.md §10 „Vorauslauf“).
  */
 size_t lwb_flights_update(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
                           long idle_confirm_ms, bool *waiting_counted);
 
 /**
  * Bleibt nach lwb_flights_apply bzw. lwb_flights_update der offene Fall (zwei Formate, das ältere
- * begonnen, das jüngere weder begonnen noch im Puffer gesehen, Puffer leer, 0 < Rest ≤ Menge des
- * jüngeren)? Dann ist unklar, ob noch das ältere druckt (mit diesem Rest) oder schon das jüngere – ohne
- * Beleg, dass der Drucker wartende Formate zählt, sieht ein Drucker, der das nicht tut, genauso aus wie
- * eine verspätete Antwort. Beim Nachdruck und nach einem Neustart rechnet der Aufrufer dann mit beiden
- * Möglichkeiten (lwb_reprint_certain; ARCHITECTURE.md §10 „Vorauslauf“).
+ * begonnen, das jüngere nicht – kein direkter Beleg: evtl. im Puffer gesehen, aber ein Rest, der nicht
+ * seine volle Menge ist, kann auch noch dem älteren gehören –, Puffer leer, 0 < Rest ≤ Menge des
+ * jüngeren)? Dann ist unklar, ob noch das ältere druckt (mit diesem Rest) oder schon das jüngere – ein
+ * Drucker, der das jüngere (noch) nicht zählt bzw. schon vorbereitet, sieht genauso aus wie eine
+ * verspätete Antwort. Beim
+ * Nachdruck und nach einem Neustart rechnet der Aufrufer dann mit beiden Möglichkeiten
+ * (lwb_reprint_certain; ARCHITECTURE.md §10 „Vorauslauf“).
  */
 bool lwb_flights_open_pair(const lwb_flight_state *flights, size_t count, const lwb_host_status *status);
 

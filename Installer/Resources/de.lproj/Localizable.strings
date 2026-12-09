@@ -3196,6 +3196,8 @@
 "Druckauftrag läuft" = "Druckauftrag läuft";
 "Bitte nachzählen" = "Bitte nachzählen";
 "Druck abgebrochen" = "Druck abgebrochen";
+"Bitte prüfen" = "Bitte prüfen";
+"Offen, ob bis zu %d weitere(s) Etikett(en) vor dem Fehler schon fertig war(en) – zum Nachdruck vorgeschlagen sind nur die sicher zuletzt gedruckten. Bitte prüfen, ob eines fehlt." = "Offen, ob bis zu %d weitere(s) Etikett(en) vor dem Fehler schon fertig war(en) – zum Nachdruck vorgeschlagen sind nur die sicher zuletzt gedruckten. Bitte prüfen, ob eines fehlt.";
 "%@: Druck angehalten" = "%@: Druck angehalten";
 
 /* MARK: Model/PrinterSession.swift */
