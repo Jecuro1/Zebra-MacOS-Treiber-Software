@@ -881,7 +881,7 @@ def test_continuous_with_clock_formats(ctx: Context) -> None:
     """Zwischen den Etiketten nicht druckende Formate (^XA^ST…^XZ, „RTC aktualisieren“): Sie gehen mit
     dem folgenden druckenden Format hinaus – der Drucker druckt trotzdem durch. Sie zählen selbst evtl.
     im Puffer: kein Beleg „zählt wartende Formate“ (with_settings)."""
-    printer = FakeZebra(print_time=0.08)
+    printer = FakeZebra(print_time=0.08, min_queries=2)
     try:
         job = labels(10)
         run = ctx.run(printer, make_job(job, rtc_between=True), timeout=30)
