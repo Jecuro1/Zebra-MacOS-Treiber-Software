@@ -83,7 +83,8 @@ extension VirtualPrinter {
     /// ``countsWaitingFormats`` keine, solange ein anderes druckt bzw. vorbereitet wird.
     private var formatsInReceiveBuffer: Int {
         if !countsWaitingFormats, queued.contains(where: { $0.started || $0.preparing }) { return 0 }
-        return queued.filter { !$0.started && !$0.preparing }.count
+        let now = ContinuousClock.now
+        return queued.filter { !$0.started && !$0.preparing && $0.countedAt <= now }.count
     }
 
     func hostStatus() -> HostStatus {
@@ -147,7 +148,10 @@ extension VirtualPrinter {
 
     func handleTilde(_ command: String, _ parameters: String) {
         switch command {
-        case "HS": respond(hostStatus().responseText)
+        case "HS":
+            labelStatusQueries += 1
+            // Testhalt: ggf. erst beim Druckbeginn eines Formats antworten (mit dem Stand von dann).
+            if !holdStatusReply() { respond(hostStatus().responseText) }
         case "HI": respond(hostIdentification().responseText + "\r\n")
         case "HQ": respondHostQuery(parameters)
         case "HM":
@@ -455,8 +459,11 @@ extension VirtualPrinter {
     /// (ohne Druckzeit) oder Exemplar für Exemplar mit der eingestellten Druckzeit (``setPrintTime(_:)``,
     /// `VirtualPrinter+Engine.swift`).
     func printOrQueue(_ label: RenderedLabel, record: String? = nil, pauseEvery: Int = 0) {
+        let entry = record ?? Self.printRecord(for: label)
+        if let limit = lateStatus.removeValue(forKey: entry) { lateStatusTarget = (entry, limit) }
         queued.append(QueuedFormat(label: label, remaining: max(1, label.quantity),
-                                   record: record ?? Self.printRecord(for: label), pauseEvery: pauseEvery))
+                                   record: entry, pauseEvery: pauseEvery,
+                                   countedAt: ContinuousClock.now + (countLag ?? .zero)))
         if queued.contains(where: { $0.started || $0.preparing }) {
             maxWaitingCount = max(maxWaitingCount, queued.filter { !$0.started && !$0.preparing }.count)
         }

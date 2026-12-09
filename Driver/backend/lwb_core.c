@@ -983,6 +983,12 @@ static bool idle_confirmed(lwb_flight_state *f, long long now_ms, long idle_conf
 size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
                          long idle_confirm_ms)
 {
+    return lwb_flights_update(flights, count, status, now_ms, idle_confirm_ms, NULL);
+}
+
+size_t lwb_flights_update(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
+                          long idle_confirm_ms, bool *waiting_counted)
+{
     if (count == 0)
         return 0;
     long fib = status->formats_in_buffer;
@@ -1017,20 +1023,31 @@ size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host
         if (fib > 0) {
             t->queued = true;           /* das jüngere wartet */
             t->idle_seen = 0;
-            if (rem > 0)
+            if (rem > 0) {
                 h->remaining = clamp_remaining(rem, h->quantity);
-            else
+                /* Wartet, während das ältere druckt: Der Drucker zählt wartende Formate. */
+                if (waiting_counted != NULL && !t->with_settings)
+                    *waiting_counted = true;
+            } else {
                 done = 1;
+            }
         } else if (rem > 0) {
-            /* Das jüngere hat begonnen und das ältere ist fertig – sicher nur, wenn das jüngere im Puffer
-             * gesehen wurde (und ihn jetzt verlassen hat) oder der Rest größer als der des älteren ist.
-             * Sonst bleibt offen, ob noch das ältere druckt (das jüngere evtl. nicht gezählt, z. B. weil
-             * der Drucker es schon vorbereitet) – warten; der Aufrufer sendet nichts Drittes. */
-            if (t->queued || rem > h->remaining) {
+            /* Das jüngere hat begonnen und das ältere ist fertig – sicher, wenn das jüngere im Puffer
+             * gesehen wurde (und ihn jetzt verlassen hat), der Rest größer als der des älteren ist oder
+             * belegt ist, dass der Drucker wartende Formate zählt (dann hat es den Puffer verlassen; die
+             * Antwort kam erst, als das ältere schon fertig war) – Letzteres nicht in der ersten Antwort
+             * nach dem Senden (`fresh`: der Drucker zählt ein gerade empfangenes Format evtl. erst eine
+             * Antwort später; die nächste entscheidet). Sonst bleibt offen, ob noch das ältere druckt (das
+             * jüngere evtl. nicht gezählt, z. B. weil der Drucker es schon vorbereitet) – warten; der
+             * Aufrufer sendet nichts Drittes. */
+            bool counted = waiting_counted != NULL && *waiting_counted && !t->unconfirmed && !t->fresh;
+            if (t->queued || rem > h->remaining || counted) {
                 done = 1;
                 t->started = true;
                 t->remaining = clamp_remaining(rem, t->quantity);
                 t->idle_seen = 0;
+            } else if (rem > t->quantity) {
+                h->remaining = clamp_remaining(rem, h->quantity);   /* mehr, als das jüngere hat: das ältere */
             }
         } else {
             /* Kein Rest: das ältere ist fertig. Das jüngere kann ebenfalls fertig sein oder gerade
@@ -1046,6 +1063,29 @@ size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host
     for (size_t k = done; k < count; k++)
         flights[k].fresh = false;
     return done;
+}
+
+bool lwb_flights_open_pair(const lwb_flight_state *flights, size_t count, const lwb_host_status *status)
+{
+    /* Mehr Rest, als das jüngere Etiketten hat: Er gehört sicher zum älteren. */
+    return count >= 2 && flights[0].started && !flights[1].started && !flights[1].queued &&
+           status->formats_in_buffer == 0 && status->labels_remaining > 0 &&
+           status->labels_remaining <= flights[1].quantity;
+}
+
+long lwb_reprint_certain(long low, long high, long setting)
+{
+    if (high < low)
+        high = low;
+    long count = setting - (high - low);
+    if (count > low)
+        count = low;
+    return count < 0 ? 0 : count;
+}
+
+bool lwb_flights_settling(size_t count, const lwb_host_status *status)
+{
+    return count > 0 && status->formats_in_buffer == 0 && status->labels_remaining == 0;
 }
 
 bool lwb_flights_slot(const lwb_flight_state *flights, size_t count, const lwb_host_status *status)

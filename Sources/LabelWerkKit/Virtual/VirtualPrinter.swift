@@ -118,6 +118,23 @@ public actor VirtualPrinter: PrinterConnection {
     /// Wartende Formate hinter einem druckenden unter „Formate im Puffer“ zählen
     /// (``setCountsWaitingFormats(_:)``, Standard an).
     var countsWaitingFormats = true
+    /// Testhalt „verspätete Antwort“ (``delayStatusReply(afterLabel:atMost:)``): Eintrag in ``printLog`` →
+    /// längste Verzögerung der ersten `~HS`-Antwort, nachdem sein Format angekommen ist.
+    var lateStatus: [String: Duration] = [:]
+    /// Angekommenes Format, dessen Druckbeginn die nächste `~HS`-Antwort abwartet, und die Höchstdauer.
+    var lateStatusTarget: (record: String, limit: Duration)?
+    /// Eine `~HS`-Abfrage wartet auf ``lateStatusTarget``.
+    var lateStatusHeld = false
+    /// Zählt zurückgehaltene Abfragen (die Höchstdauer gilt nur für ihre eigene).
+    var lateStatusGeneration = 0
+    /// Verspätete Antworten (Formate im Puffer, Restetiketten) – ``lateStatusReplies``.
+    var lateStatusLog: [LateStatusReply] = []
+    /// Testhilfe „rechtzeitig versorgt“ (``requireStatusQueries(perLabel:)``): so viele `~HS` je Exemplar.
+    var statusQueriesPerLabel = 0
+    /// `~HS`-Abfragen seit dem Druckbeginn des laufenden Exemplars.
+    var labelStatusQueries = 0
+    /// Ein gerade empfangenes Format zählt erst nach dieser Zeit im Puffer (``setCountLag(_:)``).
+    var countLag: Duration?
     /// Gedruckte Exemplare (``printLog``-Zählung) bei jedem Vorschub an die Abreißkante
     /// (``tearOffAdvances``).
     var advanceLog: [Int] = []

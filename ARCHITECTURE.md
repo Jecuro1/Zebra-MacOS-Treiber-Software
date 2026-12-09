@@ -1067,8 +1067,16 @@ extension PrinterClient {
   zwei „leer“-Antworten im Abstand von `idleConfirmInterval` – dazwischen kann der Drucker es noch
   vorbereiten). Segmente mit Download (`~DG`, `~DY`) erst in einen leeren
   Drucker; `lookahead = false`: immer nur ein Segment im Drucker (früheres Verhalten); ebenso für den Rest
-  des Auftrags, wenn ein wartendes Segment begonnen bzw. fertig erkannt wurde, ohne je im Puffer gezählt
-  worden zu sein (wie das CUPS-Backend). Ist ein Nachdruck vorgemerkt, kann aber noch nicht beginnen,
+  des Auftrags, wenn – solange der Drucker nicht belegt hat, dass er wartende Segmente zählt
+  (`waitingCounted`: Puffer > 0 und Rest > 0 mit einem Segment ohne Einstellungsformate dahinter) – zwei
+  wartende Segmente begonnen bzw. fertig erkannt wurden, ohne je im Puffer gezählt worden zu sein
+  (`unseenWaitingLimit`; eine einzelne verspätete Antwort schaltet nichts ab). Mit Beleg ist Puffer 0 und
+  Rest ≤ Rest des älteren eindeutig „das wartende druckt“ – nicht schon in der ersten Antwort nach dem
+  Senden (`fresh`, wie `lwb_flights_update`, §10). Bleibt beim Fehler bzw. Neustart offen, welches druckte
+  (`openPair`), schlägt der Sender nur Etiketten vor, die in beiden Fällen zu den letzten gehören
+  (`certainReprint(low:high:setting:)` ≙ `lwb_reprint_certain`), bzw. sendet nur erneut, was in beiden
+  Fällen fehlt (Rest des jüngeren, `uncertain(labels:)` mit seiner Menge). Ist ein
+  Nachdruck vorgemerkt, kann aber noch nicht beginnen,
   geht kein weiteres Segment des Auftrags davor hinaus. Wartegründe (Reihenfolge): Kopf offen, Papier leer, Farbband leer (nur Thermotransfer), Pause,
   Übertemperatur, Etikett im Spendemodus (nur bei ausstehenden Etiketten); Abfrage dann alle 2 s.
   Pause nach einem Fehler dieses Auftrags → `~PS`; Pause ohne vorherigen Fehler → warten.
@@ -1085,7 +1093,9 @@ extension PrinterClient {
   mit `~JA`-Pause) und Merker erneut, dann vom druckenden Segment die zuletzt gemeldeten restlichen
   Exemplare (`forResend`, an Pausen-/Schnittgrenzen geteilt; das zuletzt als gedruckt Gemeldete zählt)
   und das wartende Segment ganz, in Auftragsreihenfolge und vor allem anderen – auch ohne vorherigen
-  Fehler; meldet der Drucker den Merker nicht → nichts wiederholen, Ereignis `uncertain(labels:)` (Rest
+  Fehler; Segmente, die nur durch zwei „leer“-Antworten als gedruckt zählen und nie druckend gesehen wurden
+  (Vorbereitung länger als `idleConfirmInterval`), gehen nicht erneut hinaus, sondern ergeben
+  `uncertain(labels:)` (§10 „Entscheidung zur Lücke“); meldet der Drucker den Merker nicht → nichts wiederholen, Ereignis `uncertain(labels:)` (Rest
   beider Segmente) und `PacedJobResult.uncertain`. Behalten, aber das zuletzt vollständig gesendete Segment
   hat noch keine Antwort als angekommen gezeigt (nie im Puffer, nie begonnen) und die erste Antwort nach
   dem Verbinden zeigt es auch nicht (Formate im Puffer, allein: Restetiketten, hinter einem druckenden: mehr
@@ -1112,7 +1122,13 @@ die Abreißkante (nach dem letzten Exemplar eines Formats lag kein weiteres im P
 `maxWaitingFormats` die höchste Zahl wartender Formate hinter einem druckenden; `setRenderTime(_:)` lässt ein
 Format nach dem Verlassen des Puffers erst vorbereiten (`~HS` meldet dann weder Puffer noch Rest),
 `setCountsWaitingFormats(false)` zählt ein wartendes Format hinter einem druckenden nicht im Puffer (wie
-`render_time`/`counts_waiting` des Testgeräts im CUPS-Backend); `setQuantityPauses(true)`
+`render_time`/`counts_waiting` des Testgeräts im CUPS-Backend), `delayStatusReply(afterLabel:atMost:)` beantwortet die
+`~HS`-Abfrage nach dem Eintreffen des genannten Formats erst, wenn es zu drucken beginnt (höchstens
+`atMost`), mit dem Stand von dann – eine verspätete Antwort wie `late_status` (`lateStatusReplies`);
+`requireStatusQueries(perLabel:)` lässt ein Exemplar erst fertig werden, wenn seit seinem Beginn so viele
+`~HS`-Abfragen eingetroffen sind (wie `min_queries`: Tests mit Vorauslauf hängen so nicht davon ab, ob der
+überlastete Thread-Pool rechtzeitig fragt), `setCountLag(_:)` zählt ein gerade empfangenes Format erst
+nach dieser Zeit im Puffer (wie `count_lag`); `setQuantityPauses(true)`
 simuliert die gewollten Pausen aus `^PQq,p,0,N` (`programmedPauses`). `scheduleFault(_:afterLabels:clearAfter:pauseAfterRecovery:)`
 (`Fault`: `mediaOut`, `ribbonOut`, `headOpen`, `paused`) unterbricht nach N Exemplaren das nächste mitten im
 Druck; `^JZY` (Standard der Firmware, `setReprintAfterError(_:)`, `reprintsAfterError`) druckt es danach
@@ -1136,7 +1152,8 @@ Druckers hinweg). Fortlaufende Felder (`^SN`/`^SF`) drucken dabei den Startwert 
 folgen denselben Regeln: Auslöser sind die Merker Papier/Farbband im Status, nicht der vorrangige
 Wartegrund (Kopf offen **und** Papier leer zugleich ⇒ Nachdruck); nachgedruckt wird, sobald alle
 Etiketten bis zum Fehler fertig sind und der Drucker Platz für ein Format hat (auch wenn der Sensor das
-Rollenende erst nach dem fertigen Format meldet), der Rest des Auftrags erst nach dem Senden der
+Rollenende erst nach dem fertigen Format meldet; die Grenze „vor dem Fehler fertig“ erst, wenn ein Format,
+das beim Fehler weder im Puffer noch druckend gemeldet war, bestätigt ist, §10), der Rest des Auftrags erst nach dem Senden der
 Nachdrucke; nach dem letzten Format sind zwei störungsfreie Statusmeldungen nötig; überlappende Bereiche
 zweier Fehler werden zusammengefasst; Formate, die nur die Uhr stellen (`^XA^ST…^XZ`), gehen nicht mit.
 
@@ -2021,7 +2038,7 @@ es `argv[4]` Kopien.
     Backend nur `DEBUG: Druckjournal nicht geschrieben: …` – der Druck läuft unverändert, nur
     „Nachdrucken“ kennt den Auftrag dann nicht (Aufträge aus LabelWerk selbst stehen im Journal der App).
 
-**Vorauslauf** (`lwb_flights_apply`/`lwb_flights_slot`/`lwb_flight_printed` in `lwb_core.c`, unter Linux
+**Vorauslauf** (`lwb_flights_update`/`lwb_flights_slot`/`lwb_flight_printed` in `lwb_core.c`, unter Linux
 getestet; dieselbe Logik in der App: `PacedFlightState`, §7b). Grundlage ist `~HS` (Zebra ZPL Programming
 Guide, `~HS`): Zeile 1 Feld „number of formats in receive buffer“ – empfangene, noch nicht begonnene
 Formate –, Zeile 2 Feld „number of labels remaining in batch“ – Rest der Menge, die gerade gedruckt wird
@@ -2041,17 +2058,55 @@ die „leer“-Antworten in Folge (`idle_seen`, `idle_since`):
   bereitet der Drucker ein Format noch vor (Grafik aufbauen, ein `^GFA` von 24 KB), bevor er Restetiketten
   meldet; eine einzelne Antwort darin sähe „fertig“ (Etiketten vorzeitig gezählt – nach einem Neustart
   fehlten sie, der Nachdruck träfe das falsche Etikett). Gerade gesendet zählt die erste Antwort nicht.
+  **Entscheidung zur Lücke:** Dauert die Vorbereitung länger als `LWB_IDLE_CONFIRM_MS`, zählt das Format
+  trotzdem als gedruckt – eine Antwort, die zwischen „vorbereitet“ und „fertig“ unterscheidet, gibt `~HS`
+  nicht her, und länger zu warten kostete bei jedem kurzen Auftrag Zeit. Damit das nicht still Etiketten
+  kostet, merkt sich das Backend, wie viele so bestätigte Etiketten nie druckend gesehen wurden
+  (`labels_unverified`; ein später als begonnen gesehenes Format setzt es zurück – Formate drucken in
+  Reihenfolge). Stellt es danach einen **Neustart** fest, sendet es diese nicht erneut (sie können gedruckt
+  sein), sondern meldet `WARNING: Drucker wurde neu gestartet – n zuvor als gedruckt gezählte(s)
+  Etikett(en) nie druckend gesehen; möglicherweise fehlen sie, bitte nachzählen.` und am Ende statt „Alle …
+  gedruckt“ die Abschluss-WARNING. Ohne Neustart druckt der Drucker das Format ohnehin; das Backend kann
+  dann nur vor dem letzten Etikett enden (CUPS meldet den Auftrag etwas zu früh als fertig).
 * Zwei (das ältere druckt): Puffer > 0 → das jüngere wartet, Rest gehört dem älteren (Rest 0 → das ältere
   ist fertig); Puffer 0 und Rest > 0 → das jüngere hat begonnen und das ältere ist fertig, wenn das
-  jüngere im Puffer gesehen wurde oder der Rest größer als der des älteren ist – sonst bleibt es offen
-  (kein drittes Format; das ältere kann noch drucken, wenn der Drucker das jüngere nicht zählt); beides 0
-  → das ältere ist fertig, das jüngere wird danach wie ein einzelnes bestätigt.
-* Erkennung: Wird ein Format, das hinter einem druckenden gesendet wurde, als begonnen oder fertig
-  erkannt, ohne je im Puffer gesehen worden zu sein, zählt dieser Drucker wartende Formate womöglich
-  nicht (er bereitet sie schon vor) – `DEBUG: Drucker zählt das wartende Format nicht im Empfangspuffer
-  …`, für den Rest des Auftrags kein Vorauslauf (sicher, mit Vorschub je Format). Nach dem ZPL-Handbuch
-  zählt ein Zebra ein Format bis zum Druckbeginn; am ZD421t mit dem DEBUG-Protokoll (Punkt 4) zu
-  bestätigen.
+  jüngere im Puffer gesehen wurde, der Rest größer als der des älteren ist oder dieser Drucker im Auftrag
+  schon **belegt** hat, dass er wartende Formate zählt (s. u.) – sonst bleibt es offen (kein drittes
+  Format; das ältere kann noch drucken, wenn der Drucker das jüngere nicht zählt); beides 0 → das ältere
+  ist fertig, das jüngere wird danach wie ein einzelnes bestätigt.
+* **Beleg „zählt wartende Formate“** (`waiting_counted`, für den ganzen Auftrag, auch über einen Neustart):
+  eine Antwort mit Puffer > 0 und Rest > 0, während ein Format hinter einem druckenden liegt, das ohne
+  nicht druckende Formate davor gesendet wurde (`with_settings`: ein `^XA^ST…^XZ` o. Ä. im Puffer könnte
+  sonst als wartendes Format erscheinen) – `DEBUG: Drucker zählt das wartende Format im Empfangspuffer –
+  Vorauslauf bestätigt.` Damit ist eine **verspätete Antwort** eindeutig: Puffer 0 und Rest ≤ Rest des
+  älteren heißt, das wartende hat begonnen (es wäre sonst im Puffer gezählt) und das ältere ist fertig –
+  nicht aber die erste Antwort nach dem Senden (`fresh`): Ein Drucker, der ein gerade empfangenes Format
+  erst kurz danach im Puffer zählt, zeigt dann dasselbe, während das ältere noch druckt. Früher galt das
+  ältere damit als fertig, das Backend schickte bei jeder Abfrage ein weiteres Format (Test `count_lag`:
+  bis zu 24 im Drucker) und der Nachdruck traf die falschen Etiketten (`count_lag_reprint`). Offen heißt
+  zudem nur, solange der Rest zum jüngeren gehören kann (≤ seiner Menge; mehr Rest gehört dem älteren).
+  Vorher (bis zum ersten wartenden Format) bleibt der Fall offen; das kostet höchstens einen Vorschub. Nach
+  einem Verbindungsabbruch, der das Ankommen des jüngeren nicht zeigte (`unconfirmed`), gilt der Beleg
+  dafür nicht.
+* Erkennung eines Druckers, der wartende Formate **nicht** zählt (er bereitet sie schon vor): Nur solange
+  kein Beleg vorliegt, zählt jedes hinter einem druckenden gesendete Format, das als begonnen oder fertig
+  erkannt wird, ohne je im Puffer gesehen worden zu sein (`DEBUG: Wartendes Format nie im Empfangspuffer
+  gesehen … – 1 von 2.`); beim zweiten (`UNSEEN_WAITING_LIMIT`) `DEBUG: Drucker zählt das wartende Format
+  nicht im Empfangspuffer … – Vorauslauf für diesen Auftrag aus.` (sicher, mit Vorschub je Format). Früher
+  schaltete schon **eine** verspätete `~HS`-Antwort (Antwort erst nach dem Ende des älteren erzeugt, z. B.
+  der Drucker beschäftigt oder das Netz verzögert) den Vorauslauf für den Rest des Auftrags ab – Vorschub
+  je Etikett ab dort (CI: Vorschübe nach 17, 18 … 25 bzw. 24 statt 1). Begründung der Schwelle: Ein
+  Drucker, der wartende Formate nie zählt, zeigt auch nie einen Beleg und erreicht sie beim zweiten
+  wartenden Format; zwei verspätete Antworten genau an den ersten beiden wartenden Formaten sind
+  unwahrscheinlich und kosten dann nur den Vorauslauf (Vorschub je Etikett), keine Etiketten. Solange die
+  Schwelle nicht erreicht ist, bleibt ein offenes Paar beim Fehler und beim Neustart in beide Richtungen
+  sicher (s. u.: Grenze des Nachdrucks, Neustart) – genau dort lag früher der Fehler für einen Drucker, der
+  nicht zählt (am ersten Paar: falsches Etikett nachgedruckt, nach einem Neustart doppelt). Eine Antwort
+  zwischen zwei Etiketten (Puffer > 0 bei einem solchen Drucker, ehe er das nächste vorbereitet) kann
+  fälschlich als Beleg gelten; sie tritt nur auf, wenn das ältere schon fertig ist, und löst damit Paare
+  richtig auf – die Schwelle zu verkürzen brächte nichts. Nach dem ZPL-Handbuch zählt ein
+  Zebra ein Format bis zum Druckbeginn; am ZD421t mit dem DEBUG-Protokoll (Punkt 4) zu bestätigen (die
+  Meldung „Vorauslauf bestätigt“ muss im ersten Auftrag mit mehr als einem Format erscheinen).
 * Platz für ein weiteres: kein Format im Drucker und Drucker leer, oder ein Format, das druckt, und keins
   wartet – nie bei Fehler oder Pause (auch einer gewollten nach `^PQq,p,0,N`).
 
@@ -2063,14 +2118,34 @@ enthält noch Etiketten davor) und kein Nachdruck mehr im Drucker ist – ein be
 druckt also davor; die Nachdruck-Formate gehen ebenfalls mit Vorauslauf hinaus, danach der Rest des
 Auftrags. Bis dahin geht kein weiteres Format des Auftrags hinaus (auch nicht, wenn das druckende ^PQ-Format
 nach dem Beheben noch Etiketten vor dem Fehler druckt und der Filter das nächste erst jetzt liefert) – so
-bleibt die Reihenfolge, um den Preis eines Vorschubs an die Abreißkante in diesem seltenen Fall. **Gewollte Pausen** (`^PQq,p,0,N`): Während der Pause wartet das nächste Format schon im Puffer;
+bleibt die Reihenfolge, um den Preis eines Vorschubs an die Abreißkante in diesem seltenen Fall. **Grenze
+des Nachdrucks** („die letzten N vor dem Fehler fertigen“): Meldet die erste Antwort im Fehler Puffer 0 und
+Rest 0, während noch Formate im Drucker sind (`lwb_flights_settling`), steht nicht fest, ob das jüngste
+schon gedruckt hat – die Grenze wird erst gemerkt, wenn der stehende Drucker es bestätigt hat bzw. eine
+Antwort es zeigt (ist der Fehler vorher behoben: mit dem dann bekannten Stand). Steht beim Fehler das offene
+Paar an (s. o.), wartet das Backend eine Antwort ab (die erste kann eine verspätete sein, die nächste zeigt
+meist das jüngere im Puffer oder einen größeren Rest). Bleibt es offen, ist die Grenze `low` (das ältere
+druckt noch) oder `high` (das ältere ist fertig, das jüngere hat begonnen): Nachgedruckt werden nur die
+Etiketten, die in beiden Fällen zu den letzten N gehören (`lwb_reprint_certain`: `min(low, N − (high −
+low))`, endend bei `low`), mit `WARNING: Papier leer – offen, ob 1 weitere(s) Etikett(en) schon fertig
+war(en) … Nachgedruckt werden nur die sicher zuletzt fertigen 0 statt 1; bitte prüfen.` – nie ein falsches
+Etikett, höchstens weniger. Früher galt für einen Drucker, der wartende Formate nicht zählt, das ältere
+als fertig (CI `not_counted_reprint_*`: L002, L003 statt L001, L002 bzw. L001 statt keinem), davor bei
+einer verspäteten Antwort das jüngere als wartend (L003, L004 statt L004, L005). **Gewollte Pausen** (`^PQq,p,0,N`): Während der Pause wartet das nächste Format schon im Puffer;
 nichts wird erneut gesendet, kein `~PS`. **Neustart** mit zwei Formaten im Drucker: Vom druckenden zählt,
 was zuletzt als gedruckt gemeldet war (Menge − letzter Rest), sein Rest geht über `lwb_pq_for_resend`
 (an Pausen-/Schnittgrenzen geteilt) und das wartende ganz erneut hinaus – in Auftragsreihenfolge und vor
-noch nicht gesendeten Wiederholungen. Beim Senden des jüngeren abgebrochen: angekommen, wenn kein
+noch nicht gesendeten Wiederholungen. Zeigte die letzte Antwort vor dem Abbruch das offene Paar (s. o.),
+weiß das Backend nicht, ob das ältere noch druckte: Es sendet nur, was in beiden Fällen fehlt – vom älteren
+nichts, vom jüngeren den gemeldeten Rest – und meldet `WARNING: Drucker wurde neu gestartet – offen, ob er
+noch das vorletzte oder schon das letzte gesendete Format druckte. Erneut gesendet wird nur, was in beiden
+Fällen fehlt; möglicherweise fehlen bis zu n Etikett(en), bitte nachzählen.` (Menge des jüngeren als
+unsicher, Abschluss-WARNING). Früher kam das ältere bei einem Drucker, der nicht zählt, doppelt (CI
+`not_counted_restart_*`). Beim Senden des jüngeren abgebrochen: angekommen, wenn kein
 Teilformat verworfen wurde und der Drucker ein Format im Puffer meldet (allein im Drucker: Formate oder
 Restetiketten). Nicht prüfbar: WARNING mit dem Rest beider Formate; ebenso für das zuletzt vollständig
-übergebene, dessen Ankommen keine Antwort zeigte (Punkt 7). Bekannte Grenze wie zuvor: Etiketten,
+übergebene, dessen Ankommen keine Antwort zeigte (Punkt 7); ebenso für Etiketten, die nur durch „zweimal
+leer“ als gedruckt gezählt wurden (s. o., Entscheidung zur Lücke). Bekannte Grenze wie zuvor: Etiketten,
 die zwischen der letzten Abfrage und dem Ausschalten gedruckt wurden, kommen nach dem Neustart doppelt,
 nie fehlen welche. Sehr kurze Etiketten (Druckzeit unter dem Abfrageabstand plus Laufzeit) können vor dem
 nächsten Format fertig sein – dann bleibt es beim früheren Verhalten für dieses Etikett.
@@ -2089,14 +2164,27 @@ verloren –, nicht druckende Formate erst nach einer Bearbeitungszeit und nicht
 `^HW`/`^ID` mit RAM-Laufwerk `R:`, Papier leer/Farbband leer/Kopf offen/Pause nach N Etiketten, behoben nach
 M s, Aus- und Einschalten (auch ohne Fehler), nur die Netzverbindung weg, ein Format samt Verbindung
 verloren (`lose_format`), Vorbereitung nach dem Puffer (`render_time`), wartendes Format nicht gezählt
-(`counts_waiting=False`), langsamer Empfang, stumm, ohne `^HW`, anfangs nicht erreichbar) und prüft:
+(`counts_waiting=False`), verspätete `~HS`-Antwort ab einem Format (`late_status`: `^FD`-Text → höchstens
+so viele Sekunden; die Antwort wird gehalten, bis dieses Format zu drucken beginnt, und zeigt den Stand von
+dann, `late_snapshots`), ein Etikett erst fertig nach N `~HS`-Abfragen seit seinem Beginn (`min_queries`:
+Tests mit Vorauslauf hängen so nicht von der Last ab), ein empfangenes Format erst nach einer Zeit im Puffer
+gezählt (`count_lag`), langsamer Empfang, stumm, ohne `^HW`, anfangs
+nicht erreichbar) und prüft:
 jedes Etikett genau einmal (auch `^PQ` > 1), höchstens zwei Formate im Drucker und eins wartend, 25
 Einzeletikett-Formate mit genau einem Vorschub (am Ende, auch mit `^ST`-Formaten dazwischen), `?lookahead=0`
 (Vorschub je Etikett), Papier leer mit wartendem Format und Nachdruck (wartendes zuerst, nichts doppelt
 gesendet), Neustart mit zwei Formaten im Drucker (Rest + wartendes ganz) – diese drei auch mit 30 ms
 Vorbereitung –, ein Drucker, der das wartende Format nicht zählt (höchstens zwei im Drucker, Vorauslauf
 aus, genau einmal auch mit Neustart), ein `^PQ5`-Format mit Papier leer, dessen Nachfolger erst nach dem
-Fehler kommt (Nachdruck davor), ein Format, dessen Bytes mit der Verbindung verloren gehen (WARNING statt
+Fehler kommt (Nachdruck davor), verspätete Antworten (gewollte Pausen alle 10 mit Antworten erst nach 17
+und 18 → Vorschübe nur nach 10, 20, 25; 25 Einzeletiketten mit verspäteten Antworten, auch mit Vorbereitung
+→ ein Vorschub; am ersten wartenden Format → zwei; Rolle endet mit dem Auftrag bzw. Papier leer mitten im
+Etikett bei verspäteter Antwort → die richtigen Etiketten bzw. bei offenem Paar nur sichere mit WARNING
+nachgedruckt), verzögert gezählte Formate (`count_lag`: höchstens eins wartet, Nachdruck L009, L010), ein
+Drucker, der nicht zählt, mit Papier leer am ersten bzw. dritten Etikett (nie ein falsches nachgedruckt)
+und mit Neustart am ersten bzw. zweiten Paar (nichts doppelt, Fehlendes als unsicher gemeldet), Neustart nach einem Format, das
+während der Vorbereitung als gedruckt bestätigt wurde (WARNING „nie druckend gesehen … nachzählen“ statt
+„Alle … gedruckt“), ein Format, dessen Bytes mit der Verbindung verloren gehen (WARNING statt
 „Alle … gedruckt“), gewollte Pause alle 10 mit
 Einzeletikett-Formaten (Pausen nur nach 10 und 20), Ende erst nach
 dem letzten Etikett, `STATE` gesetzt und zurückgesetzt, Fortsetzen nach allen vier Fehlern, `~PS` nur nach

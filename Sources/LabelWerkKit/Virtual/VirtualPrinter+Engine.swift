@@ -41,6 +41,8 @@ extension VirtualPrinter {
         var pauseEvery = 0
         /// Bereits gedruckte Exemplare dieses Formats.
         var done = 0
+        /// Zählt ab hier im Puffer und kann beginnen (``VirtualPrinter/setCountLag(_:)``).
+        var countedAt = ContinuousClock.now
     }
 
     /// Fehlerzustände, die sich planen lassen.
@@ -112,6 +114,80 @@ extension VirtualPrinter {
     var printHeld: Bool {
         guard let printHoldAt else { return false }
         return printLogEntries.count >= printHoldAt
+    }
+
+    /// Eine verspätete `~HS`-Antwort (``lateStatusReplies``).
+    public struct LateStatusReply: Sendable, Hashable {
+        public var formatsInBuffer: Int
+        public var labelsRemaining: Int
+    }
+
+    /// Testhalt „verspätete Antwort“: Die erste `~HS`-Abfrage, nachdem das druckende Format mit dem
+    /// Etikett `record` (Eintrag in ``printLog``) angekommen ist, beantwortet der Drucker erst, wenn dieses
+    /// Format zu drucken beginnt (das vorige also fertig ist), höchstens nach `limit` – mit dem Stand von
+    /// dann (langsamer Rückkanal; wie `late_status` im Testgerät des CUPS-Backends, dort mit fester
+    /// Verzögerung). Die Antwort sieht das neue Format so nie im Puffer: Es druckt schon. An den
+    /// Druckbeginn statt an eine Zeit gebunden, damit ein überlasteter Thread-Pool im parallelen Testlauf
+    /// den Fall nicht verschiebt.
+    public func delayStatusReply(afterLabel record: String, atMost limit: Duration = .milliseconds(400)) {
+        lateStatus[record] = limit
+    }
+
+    /// Bisher verspätet beantwortete `~HS`-Abfragen.
+    public var lateStatusReplies: [LateStatusReply] { lateStatusLog }
+
+    /// Eine `~HS`-Abfrage: verspätet beantworten (``delayStatusReply(afterLabel:atMost:)``)? Dann `true`.
+    func holdStatusReply() -> Bool {
+        guard let target = lateStatusTarget, !lateStatusHeld else { return false }
+        if queued.contains(where: { $0.record == target.record && $0.started }) {
+            lateStatusTarget = nil
+            return false
+        }
+        lateStatusHeld = true
+        lateStatusGeneration += 1
+        let generation = lateStatusGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: target.limit)
+            await self?.answerLateStatus(generation: generation)
+        }
+        return true
+    }
+
+    /// Das erste Format beginnt zu drucken: eine darauf wartende `~HS`-Abfrage beantworten.
+    func formatStarted() {
+        if lateStatusHeld, let target = lateStatusTarget, queued.first?.record == target.record {
+            answerLateStatus()
+        }
+    }
+
+    /// Beantwortet die zurückgehaltene `~HS`-Abfrage (``delayStatusReply(afterLabel:atMost:)``); mit
+    /// `generation` nur, wenn es noch dieselbe ist (Höchstdauer abgelaufen).
+    func answerLateStatus(generation: Int? = nil) {
+        guard lateStatusHeld, generation == nil || generation == lateStatusGeneration else { return }
+        lateStatusHeld = false
+        lateStatusTarget = nil
+        let status = hostStatus()
+        lateStatusLog.append(LateStatusReply(formatsInBuffer: status.formatsInReceiveBuffer,
+                                             labelsRemaining: status.labelsRemainingInBatch))
+        respond(status.responseText)
+        deliver()
+    }
+
+    /// Testhilfe „rechtzeitig versorgt“ (nur mit Druckzeit): Ein Exemplar wird erst fertig, wenn seit seinem
+    /// Druckbeginn mindestens `count` `~HS`-Abfragen angekommen sind (höchstens 3 s zusätzlich; 0 = aus).
+    /// Der Sender fragt erst nach dem Auswerten der vorigen Antwort erneut – mit 2 hat er eine Antwort, die
+    /// das Exemplar druckend zeigt, ausgewertet und das nächste Format davor gesendet. Ein Vorschub an die
+    /// Abreißkante kommt dann nur noch daher, dass der Sender ein Format zurückhält, nie von einem
+    /// überlasteten Thread-Pool im parallelen Testlauf (wie `min_queries` im Testgerät des CUPS-Backends).
+    public func requireStatusQueries(perLabel count: Int) {
+        statusQueriesPerLabel = max(0, count)
+    }
+
+    /// Ein gerade empfangenes druckendes Format zählt erst nach `lag` unter „Formate im Puffer“ (und kann erst
+    /// dann beginnen) – ein Drucker, der es kurz danach verbucht; die erste Antwort nach dem Senden sieht es
+    /// evtl. noch nicht (Testgerät `count_lag` des CUPS-Backends). `nil` = sofort.
+    public func setCountLag(_ lag: Duration?) {
+        countLag = lag.flatMap { $0 > .zero ? $0 : nil }
     }
 
     /// `false`: Ein Format, das hinter einem druckenden wartet, zählt nicht unter „Formate im Puffer“
@@ -227,6 +303,12 @@ extension VirtualPrinter {
     /// inzwischen neu gestartetes nicht austrägt.
     private func runEngine(printTime: Duration) async {
         while canPrint, !queued.isEmpty {
+            if !queued[0].started, queued[0].countedAt > ContinuousClock.now {
+                // Noch nicht verbucht (``setCountLag(_:)``).
+                try? await Task.sleep(until: queued[0].countedAt, clock: .continuous)
+                if Task.isCancelled { return }
+                continue
+            }
             if !queued[0].started, let renderTime {
                 // Vorbereiten (Grafik aufbauen): weder im Puffer gezählt noch mit Restexemplaren.
                 queued[0].preparing = true
@@ -237,8 +319,19 @@ extension VirtualPrinter {
                 guard canPrint else { break }
             }
             queued[0].started = true
+            labelStatusQueries = 0
+            formatStarted()
             try? await Task.sleep(for: printTime)
             if Task.isCancelled { return }
+            if statusQueriesPerLabel > 0 {
+                // Testhilfe: erst fertig, wenn der Sender das Exemplar druckend sehen konnte.
+                let deadline = ContinuousClock.now + .seconds(3)
+                while labelStatusQueries < statusQueriesPerLabel, ContinuousClock.now < deadline,
+                      !queued.isEmpty, !hasPrintFault {
+                    try? await Task.sleep(for: .milliseconds(1))
+                    if Task.isCancelled { return }
+                }
+            }
             while printHeld {
                 // Testhalt: Das Exemplar bleibt in Arbeit (``holdPrinting(atLogCount:)``).
                 try? await Task.sleep(for: .milliseconds(2))

@@ -745,17 +745,28 @@ static void test_flights(void)
     CHECK_INT(lwb_flights_apply(f, 1, &s, clock_ms += 100, 100), 1);
 
     /* Wie eben, das ältere druckt noch (Rest fällt 3 → 2): unverändert offen, der Rest des älteren wird
-     * nicht aus einer Antwort übernommen, die auch dem jüngeren gehören kann. */
+     * nicht aus einer Antwort übernommen, die auch dem jüngeren (^PQ2) gehören kann. */
     f[0] = sent(3);
     f[0].started = true;
     f[0].fresh = false;
-    f[1] = sent(1);
+    f[1] = sent(2);
     s = hs(0, 3);
     CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
     s = hs(0, 2);
     CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
     CHECK_INT(f[0].remaining, 3);
     CHECK(!f[1].started && !f[1].queued);
+    CHECK(lwb_flights_open_pair(f, 2, &s));
+    /* Hat das jüngere weniger Etiketten (^PQ1) als der Rest, gehört er sicher dem älteren: übernehmen
+     * (für den Nachdruck nach einem Fehler; offen bleibt nichts). */
+    f[1] = sent(1);
+    s = hs(0, 3);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
+    s = hs(0, 2);
+    CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 0);
+    CHECK_INT(f[0].remaining, 2);
+    CHECK(!f[1].started && !f[1].queued);
+    CHECK(!lwb_flights_open_pair(f, 2, &s));
 
     /* Rest größer als der des älteren: das jüngere (^PQ5) hat sicher begonnen. */
     f[0] = sent(2);
@@ -815,6 +826,136 @@ static void test_flights(void)
     CHECK_INT(lwb_flights_apply(f, 2, &s, clock_ms += 100, 100), 1);
 }
 
+/* Verspätete Antworten: das jüngere nie im Puffer gesehen (lwb_flights_update, _open_pair, _settling). */
+static void test_flights_waiting_counted(void)
+{
+    long long clock_ms = 0;
+    lwb_host_status s;
+    lwb_flight_state f[2];
+    bool counted = false;
+
+    /* Ohne Beleg bleibt der Fall offen (Einzeletiketten: Rest 1 kann zu beiden gehören). */
+    f[0] = sent(1);
+    f[0].started = true;
+    f[0].fresh = false;
+    f[1] = sent(1);
+    s = hs(0, 1);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 0);
+    CHECK(!counted);
+    CHECK(!f[1].started);
+    CHECK(lwb_flights_open_pair(f, 2, &s));
+    CHECK(!lwb_flights_slot(f, 2, &s));
+    /* NULL wie lwb_flights_apply. */
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, NULL), 0);
+
+    /* Beleg: das jüngere wartet im Puffer, während das ältere druckt. */
+    f[1] = sent(1);
+    s = hs(1, 1);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 0);
+    CHECK(counted);
+    CHECK(f[1].queued);
+    CHECK(!lwb_flights_open_pair(f, 2, &s));
+    /* Rest 0 mit Puffer > 0 (zwischen zwei Formaten) belegt nichts. */
+    bool between = false;
+    f[0] = sent(1);
+    f[0].started = true;
+    f[1] = sent(1);
+    s = hs(1, 0);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &between), 1);
+    CHECK(!between);
+    /* Mit nicht druckenden Formaten davor gesendet: Sie können selbst im Puffer zählen – kein Beleg. */
+    f[0] = sent(1);
+    f[0].started = true;
+    f[1] = sent(1);
+    f[1].with_settings = true;
+    s = hs(1, 1);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &between), 0);
+    CHECK(!between);
+    CHECK(f[1].queued);
+
+    /* Belegt: Die Antwort kam erst, als das ältere fertig war – das ungesehene jüngere druckt. Nicht schon
+     * die erste Antwort nach dem Senden (`fresh`): Ein Drucker, der ein gerade empfangenes Format erst kurz
+     * danach zählt, zeigt dann dasselbe, während das ältere noch druckt – das hieße „fertig“ und gäbe Platz
+     * für ein drittes (früher bis zu 24 Formate im Drucker, Nachdruck noch nicht gedruckter Etiketten). */
+    f[0] = sent(1);
+    f[0].started = true;
+    f[0].fresh = false;
+    f[1] = sent(1);
+    s = hs(0, 1);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 0);
+    CHECK(!f[1].started && !f[1].fresh);
+    CHECK(lwb_flights_open_pair(f, 2, &s));
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 1);
+    CHECK(f[1].started);
+    CHECK_INT(f[1].remaining, 1);
+    CHECK(lwb_flights_slot(&f[1], 1, &s));
+    /* Ebenso mit ^PQ: das jüngere (^PQ3) hat schon eines gedruckt, Rest 2 ≤ Rest des älteren (3). */
+    f[0] = sent(5);
+    f[0].started = true;
+    f[0].remaining = 3;
+    f[1] = sent(3);
+    s = hs(0, 2);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 0);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 1);
+    CHECK_INT(lwb_flight_printed(&f[1]), 1);
+    /* Nach einem Verbindungsabbruch nicht gezeigt, dass das jüngere ankam: nicht auflösen (evtl. verloren). */
+    f[0] = sent(1);
+    f[0].started = true;
+    f[1] = sent(1);
+    f[1].unconfirmed = true;
+    s = hs(0, 1);
+    CHECK_INT(lwb_flights_update(f, 2, &s, clock_ms += 100, 100, &counted), 0);
+    CHECK(lwb_flights_open_pair(f, 2, &s));
+
+    /* Zu bestätigen: Puffer leer, kein Rest, ein Format im Drucker (nie druckend gesehen). */
+    CHECK(lwb_flights_settling(1, &(lwb_host_status){ 0 }));
+    CHECK(!lwb_flights_settling(0, &(lwb_host_status){ 0 }));
+    s = hs(1, 0);
+    CHECK(!lwb_flights_settling(1, &s));
+    s = hs(0, 1);
+    CHECK(!lwb_flights_settling(1, &s));
+    /* Papier leer genau nach dem jüngeren (nie gesehen): Das ältere ist fertig, das jüngere wird bei
+     * stehendem Drucker nach idle_confirm bestätigt. */
+    f[0] = sent(1);
+    f[0].started = true;
+    f[0].fresh = false;
+    f[1] = sent(1);
+    f[1].fresh = false;
+    s = hs(0, 0);
+    s.paper_out = true;
+    CHECK_INT(lwb_flights_update(f, 2, &s, 1000, 100, NULL), 1);
+    CHECK(lwb_flights_settling(1, &s));
+    CHECK_INT(lwb_flights_update(&f[1], 1, &s, 1050, 100, NULL), 0);
+    CHECK_INT(lwb_flights_update(&f[1], 1, &s, 1100, 100, NULL), 1);
+
+    /* Offen nur, solange der Rest zum jüngeren gehören kann (≤ seiner Menge). */
+    f[0] = sent(3);
+    f[0].started = true;
+    f[1] = sent(2);
+    f[1].fresh = false;
+    s = hs(0, 2);
+    CHECK(lwb_flights_open_pair(f, 2, &s));
+    s = hs(0, 3);
+    CHECK(!lwb_flights_open_pair(f, 2, &s));
+    CHECK(!lwb_flights_open_pair(f, 1, &s));
+}
+
+/* Nachdruck bei offenem Paar: nur, was in beiden Fällen zu den letzten gehört (lwb_reprint_certain). */
+static void test_reprint_certain(void)
+{
+    CHECK_INT(lwb_reprint_certain(5, 5, 2), 2);   /* nicht offen */
+    CHECK_INT(lwb_reprint_certain(1, 1, 3), 1);
+    CHECK_INT(lwb_reprint_certain(0, 0, 2), 0);
+    /* L001, L002 sicher fertig, L003 offen: von 2 nur L002 (L001 gehört dazu, wenn L003 noch druckt;
+     * L003, wenn es fertig ist – beides nicht sicher). */
+    CHECK_INT(lwb_reprint_certain(2, 3, 2), 1);
+    CHECK_INT(lwb_reprint_certain(0, 1, 1), 0);   /* mitten im 1.: vielleicht noch keins fertig */
+    CHECK_INT(lwb_reprint_certain(4, 5, 1), 0);
+    CHECK_INT(lwb_reprint_certain(4, 6, 5), 3);   /* jüngeres mit ^PQ2: zwei offen */
+    CHECK_INT(lwb_reprint_certain(4, 6, 2), 0);
+    CHECK_INT(lwb_reprint_certain(3, 2, 2), 2);   /* high < low zählt wie low */
+}
+
 /* --- Rahmen ------------------------------------------------------------------------------ */
 
 typedef struct test_case {
@@ -838,6 +979,8 @@ static const test_case TESTS[] = {
     { "directory", test_directory },
     { "uri", test_uri },
     { "flights", test_flights },
+    { "flights_waiting_counted", test_flights_waiting_counted },
+    { "reprint_certain", test_reprint_certain },
 };
 
 int main(int argc, char **argv)

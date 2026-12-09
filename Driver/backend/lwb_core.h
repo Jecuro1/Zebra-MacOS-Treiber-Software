@@ -235,6 +235,8 @@ typedef struct lwb_flight_state {
     bool fresh;         /* gesendet, seither noch keine ~HS-Antwort ausgewertet */
     int idle_seen;      /* Antworten in Folge „nicht im Puffer, kein Rest“, ohne dass es begonnen hat */
     long long idle_since; /* Zeitpunkt (ms) der ersten dieser Antworten */
+    bool with_settings; /* mit nicht druckenden Formaten davor gesendet (zählen evtl. selbst im Puffer) */
+    bool unconfirmed;   /* nach einem Verbindungsabbruch nicht gezeigt, dass es ankam (evtl. verloren) */
 } lwb_flight_state;
 
 /**
@@ -264,6 +266,52 @@ typedef struct lwb_flight_state {
  */
 size_t lwb_flights_apply(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
                          long idle_confirm_ms);
+
+/**
+ * Wie lwb_flights_apply, mit dem, was über den Drucker bekannt ist: `*waiting_counted` = er zählt ein
+ * Format, das hinter einem druckenden wartet, unter „formats in receive buffer“ (wie das ZPL-Handbuch es
+ * beschreibt). Belegt ist das erst, wenn eine Antwort das jüngere Format im Puffer zeigt, während das
+ * ältere noch druckt (Puffer > 0, Rest > 0) und mit dem jüngeren nichts anderes gesendet wurde, das
+ * selbst im Puffer zählen könnte (`with_settings`) – dann setzt die Funktion `*waiting_counted`. Ein
+ * Drucker ändert das nicht; der Aufrufer merkt es sich für den Auftrag.
+ *
+ * Ist es belegt, entscheidet sie den sonst offenen Fall (Puffer leer, Rest > 0, das jüngere nie im
+ * Puffer gesehen, Rest ≤ dem des älteren): Das jüngere hat den Puffer verlassen, also begonnen, das
+ * ältere ist fertig. So kommt es, wenn eine Antwort erst eintrifft, nachdem das ältere fertig ist (das
+ * jüngere wartete nur zwischen zwei Abfragen im Puffer) – nicht in der ersten Antwort nach dem Senden des
+ * jüngeren (`fresh`: der Drucker zählt ein gerade empfangenes Format evtl. erst eine Antwort später – das
+ * hieße sonst „fertig“, während das ältere noch druckt; die nächste Antwort entscheidet) und nicht für ein
+ * jüngeres, dessen Ankommen nach einem Verbindungsabbruch keine Antwort zeigte (`unconfirmed`: nicht im
+ * Puffer kann dort auch „nie angekommen“ heißen). Ohne Beleg (`waiting_counted` NULL oder false) bleibt
+ * der Fall offen wie bei lwb_flights_apply.
+ */
+size_t lwb_flights_update(lwb_flight_state *flights, size_t count, const lwb_host_status *status, long long now_ms,
+                          long idle_confirm_ms, bool *waiting_counted);
+
+/**
+ * Bleibt nach lwb_flights_apply bzw. lwb_flights_update der offene Fall (zwei Formate, das ältere
+ * begonnen, das jüngere weder begonnen noch im Puffer gesehen, Puffer leer, 0 < Rest ≤ Menge des
+ * jüngeren)? Dann ist unklar, ob noch das ältere druckt (mit diesem Rest) oder schon das jüngere – ohne
+ * Beleg, dass der Drucker wartende Formate zählt, sieht ein Drucker, der das nicht tut, genauso aus wie
+ * eine verspätete Antwort. Beim Nachdruck und nach einem Neustart rechnet der Aufrufer dann mit beiden
+ * Möglichkeiten (lwb_reprint_certain; ARCHITECTURE.md §10 „Vorauslauf“).
+ */
+bool lwb_flights_open_pair(const lwb_flight_state *flights, size_t count, const lwb_host_status *status);
+
+/**
+ * Nachdruck, wenn beim Fehler offen ist, ob `low` oder `high` Etiketten fertig waren (lwb_flights_open_pair):
+ * so viele der `setting` zuletzt fertigen gehören in beiden Fällen dazu – die letzten davon bis `low`.
+ * Nur sie nachdrucken; nie eines, das in einem der Fälle nicht dazugehört (falscher Inhalt). Mit
+ * `high` = `low` einfach min(setting, low).
+ */
+long lwb_reprint_certain(long low, long high, long setting);
+
+/**
+ * Ist noch ein Format zu bestätigen (Puffer leer, kein Rest, aber ein Format im Drucker, das nie als
+ * druckend gesehen wurde – fertig oder in Vorbereitung)? Bei einem Fehler steht der Drucker; weitere
+ * Abfragen bestätigen es nach `idle_confirm_ms`, ohne dass sich etwas ändert.
+ */
+bool lwb_flights_settling(size_t count, const lwb_host_status *status);
 
 /**
  * Darf das nächste Format gesendet werden (ohne Fehler bzw. Pause, das prüft der Aufrufer)? Ohne

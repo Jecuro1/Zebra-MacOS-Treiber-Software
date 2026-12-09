@@ -28,8 +28,13 @@
  *      Etikett gedruckt ist. Das erste Etikett geht los, sobald es vom Filter vollständig da ist;
  *      während des Wartens liest das Backend weiter (Gesamtzahl „Etikett 3 von 50“, sobald das
  *      Auftragsende gelesen ist). URI-Option lookahead=0: wie früher immer nur ein Format im Drucker;
- *      ebenso für den Rest des Auftrags, wenn der Drucker ein wartendes Format nicht im Puffer zählt
- *      (check_waiting_counted).
+ *      ebenso für den Rest des Auftrags, wenn der Drucker zwei wartend gesendete Formate nie im Puffer
+ *      zeigte, bevor er überhaupt eines dort zeigte (check_waiting_counted). Hat er einmal ein wartendes
+ *      Format im Puffer gezeigt, während ein anderes druckte (waiting_counted), gilt ein ungesehenes,
+ *      das den Puffer verlassen hat, als begonnen – eine verspätete ~HS-Antwort kostet dann nichts;
+ *      nicht aber schon in der ersten Antwort nach seinem Senden (fresh: der Drucker zählt ein gerade
+ *      empfangenes Format evtl. erst kurz danach). Bleibt offen, welches der beiden druckt
+ *      (lwb_flights_open_pair), rechnen Nachdruck (Punkt 9) und Neustart (Punkt 6) mit beidem.
  *   5. Papier leer, Farbband leer (nur Thermotransfer), Druckkopf offen, Pause: CUPS erfährt es
  *      über „STATE: +media-empty-error“ usw. und eine deutsche INFO-Meldung; das Backend fragt alle
  *      2 s nach und setzt fort, sobald der Fehler behoben ist (der Drucker wiederholt das
@@ -42,7 +47,9 @@
  *      (sobald er bereit ist) der Neustart-Merker per ^HW. Behalten: nichts erneut senden – was er
  *      inzwischen gedruckt hat, zählt. Neu gestartet: Auftragskopf, ^JZY, Merker, dann das Format, das
  *      druckte, mit den zuletzt gemeldeten Restetiketten und das wartende ganz (auch ohne vorherigen
- *      Fehler; was davon schon gedruckt war, zählt). Zeigt beim Behalten keine Antwort, dass das zuletzt
+ *      Fehler; was davon schon gedruckt war, zählt). War zuletzt offen, ob noch das ältere oder schon
+ *      das jüngere druckte: nur, was in beiden Fällen fehlt (Rest des jüngeren), dazu eine WARNING mit
+ *      seiner Menge – nie doppelt. Zeigt beim Behalten keine Antwort, dass das zuletzt
  *      vollständig gesendete Format ankam (es kann mit der Verbindung verloren sein): WARNING wie unten.
  *      Meldet der Drucker den Merker nicht: nichts automatisch wiederholen, WARNING mit der Zahl
  *      der möglicherweise fehlenden Etiketten. Beim Senden abgebrochen: ein Teilformat verwirft
@@ -55,7 +62,9 @@
  *      Meldet der Drucker „Papier leer“ oder
  *      „Farbband leer“ (auch ein Fehler, der von selbst verschwindet, etwa ein Klebestreifen),
  *      merkt sich das Backend die letzten N vor dem Fehler fertig gedruckten Etiketten – das
- *      unterbrochene wiederholt der Drucker wegen ^JZY ohnehin. Das Format, das beim Fehler schon im
+ *      unterbrochene wiederholt der Drucker wegen ^JZY ohnehin. Ist offen, welches Format druckte,
+ *      nur die Etiketten, die in beiden Fällen dazugehören (lwb_reprint_certain), mit WARNING. Das
+ *      Format, das beim Fehler schon im
  *      Puffer wartet (Vorauslauf), bleibt dort und druckt nach dem Beheben – es wird nicht erneut
  *      gesendet. Danach (sobald alle Etiketten bis zum Fehler fertig sind und wieder Platz ist)
  *      sendet das Backend die N Etiketten erneut (ihre Formate, ^PQ = Anzahl, in ursprünglicher
@@ -358,12 +367,26 @@ typedef struct job {
     lwb_prefixes held_after;
     bool printing_sent;           /* ein druckendes Format ist gesendet */
     bool lookahead;               /* Vorauslauf (URI-Option lookahead=0 schaltet ihn ab) */
+    /* Belegt (lwb_flights_update): Der Drucker zählt ein Format, das hinter einem druckenden wartet,
+     * unter „Formate im Puffer“. Gilt für den ganzen Auftrag (auch über Neustarts). */
+    bool waiting_counted;
+    /* Solange das nicht belegt ist: wartend gesendete Formate, die begonnen bzw. fertig waren, ohne je im
+     * Puffer gesehen worden zu sein (check_waiting_counted). */
+    int unseen_waiting;
+    /* Die zuletzt für die Formate im Drucker ausgewertete ~HS-Antwort (wait_for_slot): Nach einem Neustart
+     * zeigt sie, ob offen blieb, welches von zwei Formaten druckte (flights_to_resend). */
+    lwb_host_status applied_status;
+    bool applied_valid;
     long logged_buffer;           /* zuletzt protokollierte ~HS-Felder (DEBUG), −1 = noch keine */
     long logged_remaining;
 
     long labels_done;
     long labels_total;            /* 0 = unbekannt */
     long labels_uncertain;        /* nach Verbindungsabbruch nicht prüfbar */
+    /* Etiketten von Formaten, die nur über „zweimal leer“ (idle_confirm) als fertig zählen – nie als
+     * druckend gesehen –, solange danach kein Format beginnen gesehen wurde (der Drucker druckt in
+     * Reihenfolge: beginnt ein späteres, sind sie gedruckt). Ein Neustart bis dahin: nicht prüfbar. */
+    long labels_unverified;
     long reported_label;
     unsigned reported_reasons;
     bool reported_connecting;
@@ -380,6 +403,8 @@ typedef struct job {
     size_t history_capacity;
     size_t history_bytes;
     bool reprint_episode;            /* Papier/Farbband leer seit dem letzten fehlerfreien Stand */
+    int reprint_deferred;            /* Stand dieses Fehlers noch nicht gemerkt: REPRINT_* + 1, 0 = nichts */
+    int reprint_waited;              /* seither ausgewertete Antworten (handle_reasons) */
     reprint_request pending[REPRINT_QUEUE];
     size_t pending_count;
     bool reprint_active;             /* ein Nachdruck läuft (Formate in `slices`) */
@@ -979,26 +1004,51 @@ static void history_free(job *j)
     j->history_capacity = 0;
 }
 
+static size_t flight_states(const job *j, lwb_flight_state *states);
+
 /*
- * Papier bzw. Farbband leer tritt ein (einmal je Fehler): die letzten reprint_setting vor dem Fehler
- * fertig gedruckten Etiketten zum Nachdruck vormerken. Fertig = Etiketten der erledigten Formate
- * plus die schon gedruckten des Formats, das gerade druckt (lwb_flights_apply hat den Status schon
- * ausgewertet; das unterbrochene Etikett zählt nicht, es wiederholt der Drucker wegen ^JZY; ein Format,
- * das noch im Puffer wartet, zählt nicht). Nachgedruckte Etiketten zählen nicht mit.
+ * Papier bzw. Farbband leer (einmal je Fehler, sobald der Stand feststeht – handle_reasons): die letzten
+ * reprint_setting vor dem Fehler fertig gedruckten Etiketten zum Nachdruck vormerken. Fertig = Etiketten
+ * der erledigten Formate plus die schon gedruckten des Formats, das gerade druckt (lwb_flights_update hat
+ * den Status schon ausgewertet; das unterbrochene Etikett zählt nicht, es wiederholt der Drucker wegen
+ * ^JZY; ein Format, das noch im Puffer wartet, zählt nicht). Nachgedruckte Etiketten zählen nicht mit.
+ * Bleibt offen, ob noch das ältere von zwei Formaten druckt oder schon das jüngere (lwb_flights_open_pair:
+ * ohne Beleg, dass der Drucker wartende Formate zählt, sieht ein Drucker, der das nicht tut, genauso aus
+ * wie eine verspätete Antwort), nur die Etiketten nachdrucken, die in beiden Fällen zu den letzten
+ * gehören (lwb_reprint_certain) – nie ein falsches – und warnen.
  */
-static void note_reprint(job *j, int kind)
+static void note_reprint(job *j, int kind, const lwb_host_status *status)
 {
     if (j->reprint_setting <= 0)
         return;
+    const char *cause = kind == REPRINT_RIBBON ? "Farbband leer" : "Papier leer";
     long completed = j->labels_done;
     for (size_t k = 0; k < j->flight_count; k++) {
         if (!j->flights[k].reprint)
             completed += lwb_flight_printed(&j->flights[k].st);
     }
-    long count = completed < j->reprint_setting ? completed : j->reprint_setting;
+    long high = completed;
+    lwb_flight_state states[LWB_LOOKAHEAD];
+    size_t n = flight_states(j, states);
+    if (lwb_flights_open_pair(states, n, status)) {
+        /* Druckt noch das ältere, gehört der Rest ihm; druckt schon das jüngere, ist das ältere fertig und
+         * der Rest gehört dem jüngeren. */
+        long rem = status->labels_remaining;
+        completed = j->labels_done;
+        if (!j->flights[0].reprint)
+            completed += states[0].quantity - (rem < states[0].quantity ? rem : states[0].quantity);
+        high = j->labels_done + (j->flights[0].reprint ? 0 : states[0].quantity) +
+               (j->flights[1].reprint ? 0 : states[1].quantity - rem);
+    }
+    long count = lwb_reprint_certain(completed, high, j->reprint_setting);
+    if (high > completed) {
+        message("WARNING", "%s – offen, ob %ld weitere(s) Etikett(en) schon fertig war(en) (der Drucker zeigte "
+                           "nicht, welches Format druckte): Nachgedruckt werden nur die sicher zuletzt fertigen "
+                           "%ld statt %ld; bitte prüfen.",
+                cause, high - completed, count, j->reprint_setting);
+    }
     if (count <= 0) {
-        message("DEBUG", "%s – noch kein Etikett fertig, kein Nachdruck.",
-                kind == REPRINT_RIBBON ? "Farbband leer" : "Papier leer");
+        message("DEBUG", "%s – noch kein Etikett sicher fertig, kein Nachdruck.", cause);
         return;
     }
     for (size_t k = 0; k < j->pending_count; k++) {
@@ -1014,8 +1064,8 @@ static void note_reprint(job *j, int kind)
             long first = last_first < completed - count ? last_first : completed - count;
             last->anchor = completed;
             last->count = completed - first;
-            message("DEBUG", "%s nach %ld Etikett(en) – Nachdruck auf die letzten %ld erweitert.",
-                    kind == REPRINT_RIBBON ? "Farbband leer" : "Papier leer", completed, last->count);
+            message("DEBUG", "%s nach %ld Etikett(en) – Nachdruck auf die letzten %ld erweitert.", cause,
+                    completed, last->count);
             return;
         }
     }
@@ -1028,8 +1078,8 @@ static void note_reprint(job *j, int kind)
     j->pending[j->pending_count].count = count;
     j->pending[j->pending_count].kind = kind;
     j->pending_count++;
-    message("DEBUG", "%s nach %ld Etikett(en) – nach dem Beheben werden die letzten %ld nachgedruckt.",
-            kind == REPRINT_RIBBON ? "Farbband leer" : "Papier leer", completed, count);
+    message("DEBUG", "%s nach %ld Etikett(en) – nach dem Beheben werden die letzten %ld nachgedruckt.", cause,
+            completed, count);
 }
 
 /*
@@ -1040,14 +1090,35 @@ static int handle_reasons(job *j, const lwb_host_status *status, unsigned *reaso
 {
     unsigned reasons = lwb_status_reasons(status);
     report_reasons(j, reasons);
-    if ((reasons & (LWB_REASON_MEDIA_EMPTY | LWB_REASON_RIBBON_EMPTY)) && !j->reprint_episode) {
+    bool empty = (reasons & (LWB_REASON_MEDIA_EMPTY | LWB_REASON_RIBBON_EMPTY)) != 0;
+    if (empty && !j->reprint_episode) {
         /* Nur Papier/Farbband leer (auch ein Fehler, der von selbst verschwindet) – nicht Kopf offen
          * oder Pause allein; einmal je Fehler (bis der Drucker wieder fehlerfrei meldet). */
         j->reprint_episode = true;
-        note_reprint(j, (reasons & LWB_REASON_MEDIA_EMPTY) ? REPRINT_MEDIA : REPRINT_RIBBON);
-    } else if (reasons == 0) {
-        j->reprint_episode = false;
+        j->reprint_deferred = ((reasons & LWB_REASON_MEDIA_EMPTY) ? REPRINT_MEDIA : REPRINT_RIBBON) + 1;
+        j->reprint_waited = 0;
     }
+    if (j->reprint_deferred != 0) {
+        /* Den Stand erst merken, wenn er feststeht – der Drucker steht, weitere Abfragen ändern nichts mehr
+         * am Druck, nur am Wissen: Ein nie als druckend gesehenes Format bestätigen sie nach idle_confirm
+         * (die Rolle endete genau nach ihm); ein offenes Paar (lwb_flights_open_pair) klärt die nächste
+         * Antwort, wenn das jüngere gerade erst gesendet war (`fresh`: der Drucker zählt es evtl. erst dann;
+         * wartet es, zeigt der stehende Drucker es im Puffer). Ist der Fehler vorher weg, mit dem, was
+         * jetzt bekannt ist. */
+        lwb_flight_state states[LWB_LOOKAHEAD];
+        size_t n = flight_states(j, states);
+        bool settling = lwb_flights_settling(j->flight_count, status) ||
+                        (lwb_flights_open_pair(states, n, status) && j->reprint_waited == 0);
+        if (!empty || !settling) {
+            int kind = j->reprint_deferred - 1;
+            j->reprint_deferred = 0;
+            note_reprint(j, kind, status);
+        } else {
+            j->reprint_waited++;
+        }
+    }
+    if (reasons == 0)
+        j->reprint_episode = false;
     if (reasons & (LWB_REASON_MEDIA_EMPTY | LWB_REASON_RIBBON_EMPTY | LWB_REASON_COVER_OPEN)) {
         j->fault_seen = true;
     } else if (reasons == LWB_REASON_PAUSED && j->fault_seen && !j->resume_sent) {
@@ -1181,9 +1252,28 @@ static void resend_free(job *j)
  * Reihenfolge und vor noch nicht gesendete Wiederholungen – auf die Liste der erneut zu sendenden,
  * so geteilt, dass Pausen bzw. Schnitte (^PQq,p,0,N/Y) an ihrer Stelle im Auftrag bleiben
  * (lwb_pq_for_resend). Liefert die Zahl der erneut zu sendenden Etiketten.
+ *
+ * Blieb zuletzt offen, welches von zwei Formaten druckte (lwb_flights_open_pair, das jüngere nicht gerade
+ * erst gesendet – ohne Beleg, dass der Drucker wartende Formate zählt): Druckte schon das jüngere, ist
+ * das ältere fertig, es erneut zu senden druckte es doppelt; druckte noch das ältere, fehlen sein Rest und
+ * die Etiketten des jüngeren. Erneut gesendet wird nur, was in beiden Fällen fehlt (vom jüngeren so viele,
+ * wie der Rest meldete), der Rest ist nicht prüfbar: WARNING „nachzählen“ (labels_uncertain).
  */
 static long flights_to_resend(job *j)
 {
+    long forced[LWB_LOOKAHEAD] = { -1, -1 };
+    lwb_flight_state states[LWB_LOOKAHEAD];
+    size_t n = flight_states(j, states);
+    if (j->applied_valid && n == 2 && j->flights[1].written && !states[1].fresh &&
+        lwb_flights_open_pair(states, n, &j->applied_status)) {
+        forced[0] = 0;
+        forced[1] = j->applied_status.labels_remaining;
+        message("WARNING", "Drucker wurde neu gestartet – offen, ob er noch das vorletzte oder schon das letzte "
+                           "gesendete Format druckte. Erneut gesendet wird nur, was in beiden Fällen fehlt; "
+                           "möglicherweise fehlen bis zu %ld Etikett(en), bitte nachzählen.",
+                states[1].quantity);
+        j->labels_uncertain += states[1].quantity;
+    }
     flight *older = j->resend;
     size_t older_count = j->resend_count;
     j->resend = NULL;
@@ -1194,6 +1284,8 @@ static long flights_to_resend(job *j)
         flight *f = &j->flights[k];
         long quantity = f->st.quantity;
         long remaining = f->st.started && f->st.remaining > 0 ? f->st.remaining : quantity;
+        if (k < LWB_LOOKAHEAD && forced[k] >= 0)
+            remaining = forced[k];
         if (remaining > quantity)
             remaining = quantity;
         long printed = quantity - remaining;
@@ -1207,7 +1299,7 @@ static long flights_to_resend(job *j)
             }
         }
         lwb_pq pieces[2];
-        size_t piece_count = lwb_pq_for_resend(&f->pq, remaining, pieces);
+        size_t piece_count = remaining > 0 ? lwb_pq_for_resend(&f->pq, remaining, pieces) : 0;
         for (size_t p = 0; p < piece_count; p++)
             resend_push(j, f, &pieces[p], f->rewrite || printed > 0 || piece_count > 1);
         total += remaining;
@@ -1337,6 +1429,16 @@ static int resume_after_reconnect(job *j, int verdict, const lwb_host_status *st
                                   lwb_prefixes expected)
 {
     if (verdict == PRINTER_RESTARTED) {
+        if (j->labels_unverified > 0) {
+            /* Ein Format, das der Drucker länger als idle_confirm vorbereitete, sah wie fertig aus – ob
+             * es vor dem Neustart gedruckt wurde, lässt sich nicht prüfen (erneut senden könnte doppelt
+             * drucken). */
+            message("WARNING", "Drucker wurde neu gestartet – %ld zuvor als gedruckt gezählte(s) Etikett(en) "
+                               "nie druckend gesehen; möglicherweise fehlen sie, bitte nachzählen.",
+                    j->labels_unverified);
+            j->labels_uncertain += j->labels_unverified;
+            j->labels_unverified = 0;
+        }
         if (j->flight_count > 0) {
             long total = flights_to_resend(j);
             message("INFO", "Drucker wurde neu gestartet – %ld Etikett(en) werden erneut gesendet.", total);
@@ -1369,6 +1471,7 @@ static int resume_after_reconnect(job *j, int verdict, const lwb_host_status *st
             if (status->formats_in_buffer > 0)
                 last->st.queued = true;
             if (!shown) {
+                last->st.unconfirmed = true;
                 message("WARNING", "Verbindung zum Drucker unterbrochen – ob das zuletzt gesendete Format "
                                    "ankam, lässt sich nicht prüfen. Möglicherweise fehlen bis zu %ld "
                                    "Etikett(en); bitte nachzählen.", last->st.quantity);
@@ -1578,6 +1681,7 @@ static int launch(job *j, flight *f, bool from_resend, bool *launched)
     f->st.queued = false;
     f->st.fresh = false;
     f->st.idle_seen = 0;
+    f->st.unconfirmed = false;
     f->behind = j->flight_count > 0;
     j->flights[j->flight_count++] = *f;
     lw_buf_init(&f->data);
@@ -1633,25 +1737,42 @@ static bool priority_work(const job *j)
     return j->resend_count > 0 || j->reprint_active || reprint_can_start(j);
 }
 
+/* So viele wartend gesendete Formate, die nie im Puffer zu sehen waren, schalten den Vorauslauf ab. */
+#define UNSEEN_WAITING_LIMIT 2
+
 /*
  * Vorauslauf setzt voraus, dass der Drucker ein wartendes Format unter „formats in receive buffer“ zählt,
- * bis es zu drucken beginnt. Wurde ein Format, das hinter einem druckenden gesendet wurde, als begonnen
- * bzw. fertig erkannt, ohne je im Puffer gesehen worden zu sein, tut dieser Drucker das evtl. nicht (er
- * bereitet es schon vor) – dann für den Rest des Auftrags immer nur ein Format im Drucker (sicher, aber
- * mit Vorschub je Format). `states` ist schon ausgewertet, `done` vordere Formate sind fertig.
+ * bis es zu drucken beginnt. Belegt ist das, sobald eine Antwort ein wartendes Format im Puffer zeigt,
+ * während ein anderes druckt (lwb_flights_update setzt waiting_counted) – dann nie mehr abschalten. Bis
+ * dahin: Ein Format, das hinter einem druckenden gesendet wurde und begonnen bzw. fertig war, ohne je im
+ * Puffer gesehen worden zu sein, ist ein Hinweis, kein Beweis – auch eine verspätete Antwort (das ältere
+ * war schon fertig, das jüngere wartete nur zwischen zwei Abfragen) sieht so aus. Erst beim zweiten
+ * solchen (UNSEEN_WAITING_LIMIT; bei Einzeletiketten das 4. Format) zählt dieser Drucker wartende
+ * Formate offenbar nicht (er bereitet sie schon vor) – dann für den Rest des Auftrags immer nur ein
+ * Format im Drucker (sicher, aber mit Vorschub je Format). `states` ist schon ausgewertet, `done` vordere
+ * Formate sind fertig.
  */
 static void check_waiting_counted(job *j, const lwb_flight_state *states, size_t n, size_t done,
                                   const lwb_host_status *status)
 {
     for (size_t k = 0; k < n; k++) {
-        const flight *f = &j->flights[k];
+        flight *f = &j->flights[k];
         if (!f->behind || states[k].queued || !(k < done || states[k].started))
             continue;
-        message("DEBUG", "Drucker zählt das wartende Format nicht im Empfangspuffer (Formate im Puffer %d, "
-                         "Restetiketten %ld) – Vorauslauf für diesen Auftrag aus.",
-                status->formats_in_buffer, status->labels_remaining);
-        j->lookahead = false;
-        return;
+        f->behind = false;   /* je Format einmal */
+        if (j->waiting_counted)
+            continue;
+        j->unseen_waiting++;
+        message("DEBUG", "Wartendes Format nie im Empfangspuffer gesehen (Formate im Puffer %d, Restetiketten "
+                         "%ld) – %d von %d.", status->formats_in_buffer, status->labels_remaining,
+                j->unseen_waiting, UNSEEN_WAITING_LIMIT);
+        if (j->unseen_waiting >= UNSEEN_WAITING_LIMIT) {
+            message("DEBUG", "Drucker zählt das wartende Format nicht im Empfangspuffer (Formate im Puffer %d, "
+                             "Restetiketten %ld) – Vorauslauf für diesen Auftrag aus.",
+                    status->formats_in_buffer, status->labels_remaining);
+            j->lookahead = false;
+            return;
+        }
     }
 }
 
@@ -1701,11 +1822,21 @@ static int wait_for_slot(job *j, int mode)
         }
         lwb_flight_state states[LWB_LOOKAHEAD];
         size_t n = flight_states(j, states);
-        size_t done = lwb_flights_apply(states, n, &status, now_ms(), j->t.idle_confirm);
+        bool counted = j->waiting_counted;
+        size_t done = lwb_flights_update(states, n, &status, now_ms(), j->t.idle_confirm, &j->waiting_counted);
+        j->applied_status = status;
+        j->applied_valid = true;
+        if (j->waiting_counted && !counted)
+            message("DEBUG", "Drucker zählt das wartende Format im Empfangspuffer – Vorauslauf bestätigt.");
         if (j->lookahead)
             check_waiting_counted(j, states, n, done, &status);
-        for (size_t k = 0; k < n; k++)
+        for (size_t k = 0; k < n; k++) {
             j->flights[k].st = states[k];
+            if (states[k].started)
+                j->labels_unverified = 0;   /* begonnen: alle früheren sind gedruckt */
+            else if (k < done)
+                j->labels_unverified += states[k].quantity;
+        }
         for (size_t k = 0; k < done; k++)
             flight_complete(j);
         unsigned reasons = 0;
@@ -1862,6 +1993,8 @@ static int send_format_paced(job *j, lwb_prefixes start, lwb_prefixes after, lon
     f.st.quantity = quantity;
     for (;;) {
         int rc = ready_for_next(j, WAIT_NEXT);
+        /* Nicht druckende Formate davor zählen evtl. selbst im Puffer: kein Beleg für waiting_counted. */
+        f.st.with_settings = f.st.with_settings || j->held.len > 0;
         if (rc == 0)
             rc = flush_held(j);
         if (rc != 0) {

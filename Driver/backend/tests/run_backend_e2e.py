@@ -202,6 +202,45 @@ def assert_lookahead(printer: FakeZebra) -> None:
     check(printer.max_waiting <= 1, f"{printer.max_waiting} Formate warteten gleichzeitig im Puffer")
 
 
+GUARD_MESSAGE = "Drucker zählt das wartende Format nicht im Empfangspuffer"
+
+
+# Verspätete ~HS-Antworten (late_status): höchstens so lange wartet der Testdrucker auf den Druckbeginn.
+LATE = 2.0
+
+
+def assert_late_replies(printer: FakeZebra, run_text: str, expected: int) -> None:
+    """Verspätete ~HS-Antworten (late_status) sind eingetreten und sahen das gerade gesendete Format nie
+    im Puffer, sondern druckend (Puffer 0, Rest > 0) – sonst prüfte der Fall nichts. Der Vorauslauf bleibt an."""
+    check(len(printer.late_snapshots) == expected,
+          f"{len(printer.late_snapshots)} verspätete Antworten statt {expected}")
+    check(all(formats == 0 and remaining > 0 for formats, remaining in printer.late_snapshots),
+          f"verspätete Antwort sah das Format nicht druckend: {printer.late_snapshots}")
+    check(GUARD_MESSAGE not in run_text, "Vorauslauf wegen einer verspäteten Antwort abgeschaltet")
+
+
+def reprinted_labels(printer: FakeZebra) -> List[str]:
+    """Vom Backend nachgedruckte Etiketten (jede weitere Kopie; ^JZY druckt das unterbrochene Etikett nur
+    einmal fertig)."""
+    counts = collections.Counter(printer.printed)
+    return [name for name, count in sorted(counts.items()) for _ in range(count - 1)]
+
+
+def assert_reprint_safe(printer: FakeZebra, run: "Run", fault: Fault, setting: int, job: Sequence[str]) -> None:
+    """Nachdruck, wenn offen sein kann, welches Format beim Fehler druckte: Jedes Etikett des Auftrags ist
+    gedruckt, nachgedruckt nur Etiketten, die wirklich zu den letzten `setting` vor dem Fehler fertigen
+    gehören (nie falscher Inhalt) – fehlt einer davon, warnt das Backend."""
+    check(set(printer.printed) == set(job) and not printer.lost, f"gedruckt {printer.printed}, verloren {printer.lost}")
+    before = fault.printed_before or []
+    allowed = before[-setting:] if setting > 0 else []
+    reprints = reprinted_labels(printer)
+    check(all(name in allowed for name in reprints) and len(reprints) == len(set(reprints)),
+          f"nachgedruckt {reprints}, vor dem Fehler fertig {before} – erlaubt nur {allowed}")
+    if len(reprints) < len(allowed):
+        check(any("offen, ob" in line and "bitte prüfen" in line for line in run.lines("WARNING")),
+              f"nur {reprints} statt {allowed} nachgedruckt, ohne Warnung: {run.lines('WARNING')}")
+
+
 def check_reprint_order(printed: Sequence[str], before: Sequence[str], interrupted: str,
                         reprints: Sequence[str], rest: Sequence[str]) -> None:
     """Nach dem Fehler: das unterbrochene Etikett (^JZY), dann – falls es beim Fehler schon im Drucker
@@ -562,7 +601,20 @@ def test_programmed_pause_per_label_formats(ctx: Context) -> None:
     """Je Etikett ein Format (mehrseitiges Dokument): ^PQ1,1,0,N nur bei Etikett 10 und 20, sonst ^PQ1.
     Mit Vorauslauf wartet während der gewollten Pause schon das nächste Format im Puffer: Pausen nur nach
     10 und 20, kein ~PS, nichts doppelt, durchgedruckt (ein Vorschub an die Abreißkante, am Ende)."""
-    printer = FakeZebra(print_time=0.06)
+    run_programmed_pause_per_label_formats(ctx, {})
+
+
+def test_programmed_pause_per_label_late_replies(ctx: Context) -> None:
+    """Wie eben, aber die erste ~HS-Antwort nach L017 und nach L018 kommt erst, wenn das vorige Etikett
+    fertig ist und das neue druckt (macOS-CI: „Vorschübe nach [17, 18, 25]“): Das Backend hat schon
+    gesehen, dass der Drucker wartende Formate zählt – das ungesehene druckt also, kein Vorschub."""
+    run_programmed_pause_per_label_formats(ctx, {"L017": LATE, "L018": LATE})
+
+
+def run_programmed_pause_per_label_formats(ctx: Context, late: Dict[str, float]) -> None:
+    # min_queries: Vorschübe nur, wenn das Backend ein Format zurückhält – nicht, weil ein überlasteter
+    # Testrechner zu spät fragt.
+    printer = FakeZebra(print_time=0.06, late_status=dict(late), min_queries=2)
     try:
         operator = press_pause_when_paused(printer, presses=2, delay=0.2)
         groups = [(f"L{i:03d}", 1, ",1,0,N" if i in (10, 20) else "") for i in range(1, 26)]
@@ -578,6 +630,7 @@ def test_programmed_pause_per_label_formats(ctx: Context) -> None:
         check(printer.advance_after == [25], f"Vorschübe an die Abreißkante nach {printer.advance_after}, erwartet [25]")
         printing = [f for f in printer.formats_received if "^FD" in f]
         check(len(printing) == 25, f"{len(printing)} druckende Formate statt 25")
+        assert_late_replies(printer, run.stderr, len(late))
     finally:
         printer.close()
 
@@ -633,17 +686,27 @@ def test_programmed_pause_power_cycle(ctx: Context) -> None:
 RENDER_TIME = 0.03
 
 
-def continuous_tear_off_case(render: bool) -> Callable[[Context], None]:
+def continuous_tear_off_case(render: bool, late: Optional[Dict[str, float]] = None,
+                             advances: Sequence[int] = (25,)) -> Callable[[Context], None]:
     def test(ctx: Context) -> None:
-        run_continuous_tear_off(ctx, render)
+        run_continuous_tear_off(ctx, render, late or {}, list(advances))
     return test
 
 
-def run_continuous_tear_off(ctx: Context, render: bool) -> None:
+# Verspätete ~HS-Antworten (macOS-CI: „24 Vorschübe … erwartet 1 nach 25“): Die erste Antwort nach dem
+# Senden kommt erst, wenn das vorige Etikett fertig ist und das gerade gesendete druckt. Mitten im Auftrag
+# (das Backend hat wartende Formate schon im Puffer gesehen) kostet das eine Abfrage (die erste Antwort
+# nach dem Senden entscheidet nicht), aber keinen Vorschub; beim ersten wartenden Format des Auftrags
+# (L002) ist noch offen, ob der Drucker wartende Formate zählt – das Backend wartet, bis es sicher ist
+# (ein Vorschub nach Etikett 2), und lässt den Vorauslauf an.
+def run_continuous_tear_off(ctx: Context, render: bool, late: Dict[str, float], advances: List[int],
+                            count_lag: float = 0.0) -> None:
     """Fehlerbild ZD421 (Abreißmodus, 25 Einzel-Etiketten-Formate): Mit Vorauslauf liegt zwischen den
     Etiketten immer das nächste Format im Puffer – genau ein Vorschub an die Abreißkante, am
-    Auftragsende (früher nach jedem Etikett: Vorschub und Rückzug je Etikett)."""
-    printer = FakeZebra(print_time=0.08, render_time=RENDER_TIME if render else 0.0)
+    Auftragsende (früher nach jedem Etikett: Vorschub und Rückzug je Etikett). min_queries: Vorschübe
+    nur, wenn das Backend ein Format zurückhält – nicht, weil ein überlasteter Testrechner zu spät fragt."""
+    printer = FakeZebra(print_time=0.08, render_time=RENDER_TIME if render else 0.0, late_status=dict(late),
+                        min_queries=2, count_lag=count_lag)
     try:
         job = labels(25)
         run = ctx.run(printer, make_job(job), timeout=40)
@@ -651,13 +714,60 @@ def run_continuous_tear_off(ctx: Context, render: bool) -> None:
         assert_exactly_once(printer, job)
         assert_lookahead(printer)
         check(printer.max_waiting == 1, "kein Format wartete im Puffer – kein Vorauslauf")
-        check(printer.tear_off_advances == 1 and printer.advance_after == [25],
-              f"{printer.tear_off_advances} Vorschübe an die Abreißkante (nach {printer.advance_after}), erwartet 1 nach 25")
+        check(printer.advance_after == advances,
+              f"{printer.tear_off_advances} Vorschübe an die Abreißkante (nach {printer.advance_after}), erwartet nach {advances}")
         check(printer.idle(), "Auftrag endete, bevor der Drucker fertig war")
         infos = run.lines("INFO")
         check("Etikett 25 von 25" in infos and "Alle 25 Etiketten gedruckt." in infos, f"Fortschritt: {infos}")
+        assert_late_replies(printer, run.stderr, len(late))
+        if count_lag:
+            check("Vorauslauf bestätigt" in run.stderr, "wartendes Format nie im Puffer gesehen")
     finally:
         printer.close()
+
+
+# Drucker, der ein gerade empfangenes Format erst 8 ms später im Puffer zählt (count_lag, kürzer als der
+# Abfrageabstand von 15 ms): Die erste Antwort nach dem Senden sieht es nicht. Ist schon belegt, dass er
+# wartende Formate zählt, darf diese Antwort trotzdem nicht „das jüngere druckt“ heißen – sonst gälte das
+# ältere als fertig, und das Backend schickte ein Format je Abfrage (früher bis zu 24 im Drucker).
+def test_count_lag(ctx: Context) -> None:
+    run_continuous_tear_off(ctx, False, {}, [25], count_lag=0.008)
+
+
+def test_count_lag_reprint(ctx: Context) -> None:
+    """Wie eben, Papier leer mitten im 11. Etikett, Nachdruck 2: L009 und L010 (früher L014 und L015 –
+    Etiketten, die beim Fehler noch gar nicht gedruckt waren)."""
+    fault = Fault(after_labels=10, kind="paper", clear_after=0.4)
+    printer = FakeZebra(print_time=0.08, count_lag=0.008, min_queries=2, faults=[fault])
+    try:
+        job = labels(16)
+        run = ctx.run(printer, make_job(job), reprint=2, timeout=40)
+        assert_ok(run)
+        names = [name for name, _ in job]
+        check_reprint_order(printer.printed, names[:10], names[10], ["L009", "L010"], names[11:])
+        assert_lookahead(printer)
+        check("Nachdruck 2 von 2 (Etikettenende)" in run.lines("INFO"), f"Fortschritt: {run.lines('INFO')}")
+    finally:
+        printer.close()
+
+
+def not_counted_reprint_case(fault_after: int, setting: int) -> Callable[[Context], None]:
+    """Drucker, der wartende Formate nicht im Puffer zählt (counts_waiting=False): Papier leer mitten im
+    Etikett nach `fault_after`. Solange der Vorauslauf an ist, bleibt offen, ob noch das ältere Format druckt
+    oder schon das jüngere – nachgedruckt werden nur Etiketten, die sicher zu den letzten gehören (früher:
+    das ältere galt als fertig – falscher Inhalt, etwa L002, L003 statt L001, L002)."""
+    def test(ctx: Context) -> None:
+        fault = Fault(after_labels=fault_after, kind="paper", clear_after=0.5)
+        printer = FakeZebra(print_time=0.2, counts_waiting=False, faults=[fault])
+        try:
+            job = labels(5)
+            run = ctx.run(printer, make_job(job), reprint=setting, timeout=40)
+            assert_ok(run)
+            assert_reprint_safe(printer, run, fault, setting, [name for name, _ in job])
+            assert_lookahead(printer)
+        finally:
+            printer.close()
+    return test
 
 
 def test_lookahead_off(ctx: Context) -> None:
@@ -820,11 +930,52 @@ def test_download_is_streamed(ctx: Context) -> None:
         printer.close()
 
 
+def assert_restart_safe(printer: FakeZebra, text: str, job: Sequence[str]) -> None:
+    """Nach einem Neustart: nichts doppelt; fehlt ein Etikett, hat das Backend gewarnt (nachzählen)."""
+    counts = collections.Counter(printer.printed)
+    check(all(count == 1 for count in counts.values()), f"doppelt gedruckt: {printer.printed}")
+    missing = [name for name in job if counts[name] == 0]
+    warnings = [line for line in text.splitlines() if line.startswith("WARNING: ")]
+    check(not missing or any("nachzählen" in line for line in warnings),
+          f"fehlt {missing} ohne Warnung: {warnings}")
+    if missing:
+        check(f"Alle {len(job)} Etiketten gedruckt." not in text, "Erfolg gemeldet, obwohl Etiketten fehlen")
+
+
+def not_counted_restart_case(hold: int) -> Callable[[Context], None]:
+    """Ein Drucker, der wartende Formate nicht im Puffer zählt; aus- und einschalten, während das Etikett nach
+    `hold` gedruckten in Arbeit ist. Ist der Vorauslauf da noch an (die ersten wartenden Formate), bleibt
+    offen, ob das ältere der beiden Formate im Drucker noch druckt oder schon das jüngere: Das Backend sendet
+    nur erneut, was in beiden Fällen fehlt, und warnt – nie doppelt (früher: das ältere doppelt, ohne Warnung)."""
+    def test(ctx: Context) -> None:
+        printer = FakeZebra(print_time=0.1, counts_waiting=False)
+        printer.hold(hold)
+        try:
+            job = labels(8)
+            process, _ = ctx.start(printer, make_job(job))
+            check(wait_for(lambda: len(printer.printed) >= hold), "Druck nicht begonnen")
+            check(wait_for(lambda: printer.batch is not None and printer.held_status_queries >= 3),
+                  "kein Etikett in Arbeit bzw. Backend fragte nicht ab")
+            printer.power_cycle()
+            _, stderr = process.communicate(timeout=30)
+            text = stderr.decode("utf-8", errors="replace")
+            check(process.returncode == 0, f"Exitcode {process.returncode}\n{text[-2000:]}")
+            check("Drucker wurde neu gestartet" in text, f"Neustart nicht erkannt:\n{text[-1500:]}")
+            wait_for(printer.idle, timeout=3)
+            assert_restart_safe(printer, text, [name for name, _ in job])
+            assert_lookahead(printer)
+        finally:
+            printer.close()
+    return test
+
+
 def test_waiting_format_not_counted(ctx: Context) -> None:
     """Ein Drucker, der das wartende Format nicht unter „Formate im Puffer“ zählt (bereitet es schon vor):
     Das Backend rät nicht, welches druckt – nie mehr als zwei Formate im Drucker –, erkennt das Verhalten
     (DEBUG), schaltet den Vorauslauf für den Auftrag ab und zählt so genau, dass ein Neustart danach
-    weder Etiketten auslässt noch doppelt druckt."""
+    weder Etiketten auslässt noch doppelt druckt. (Fing eine Abfrage ein wartendes Format zufällig zwischen
+    zwei Etiketten im Puffer, ist der Vorauslauf beim Neustart evtl. noch an – dann gilt dasselbe wie in
+    not_counted_restart_case: nichts doppelt, Fehlendes gemeldet.)"""
     printer = FakeZebra(print_time=0.1, counts_waiting=False)
     printer.hold(4)   # das 5. Etikett bleibt bis zum Neustart in Arbeit
     try:
@@ -838,11 +989,14 @@ def test_waiting_format_not_counted(ctx: Context) -> None:
         _, stderr = process.communicate(timeout=30)
         text = stderr.decode("utf-8", errors="replace")
         check(process.returncode == 0, f"Exitcode {process.returncode}\n{text[-2000:]}")
-        assert_exactly_once(printer, job)
         assert_lookahead(printer)
-        check("Drucker zählt das wartende Format nicht im Empfangspuffer" in text,
-              f"Verhalten nicht erkannt:\n{text[-2000:]}")
+        check(GUARD_MESSAGE in text, f"Verhalten nicht erkannt:\n{text[-2000:]}")
         check("Drucker wurde neu gestartet" in text, f"Neustart nicht erkannt:\n{text[-1500:]}")
+        if text.index(GUARD_MESSAGE) < text.index("Drucker wurde neu gestartet"):
+            assert_exactly_once(printer, job)
+            check("WARNING" not in text, f"Warnung, obwohl genau gezählt:\n{text[-1500:]}")
+        else:
+            assert_restart_safe(printer, text, [name for name, _ in job])
     finally:
         printer.close()
 
@@ -982,6 +1136,40 @@ def test_power_cycle_after_prefix_change(ctx: Context) -> None:
         assert_exactly_once(printer, job)
         check(printer.power_cycles == 1, "kein Neustart simuliert")
         assert_lookahead(printer)
+    finally:
+        printer.close()
+
+
+def test_restart_after_idle_confirmed(ctx: Context) -> None:
+    """Grenze von „zweimal leer“: Der Drucker bereitet jedes Format länger vor (render_time 0,25 s), als
+    LW_BACKEND_IDLE_CONFIRM_MS (60 ms) wartet – das Backend zählt L002 als fertig, während es noch
+    vorbereitet wird, und sendet L003. Jetzt aus- und einschalten: L002 ist verloren. Nicht stillschweigend
+    – ein Format, das nie druckend gesehen wurde, gilt bis zum Beginn eines späteren als nicht geprüft:
+    WARNING „nachzählen“, keine Erfolgsmeldung."""
+    printer = FakeZebra(print_time=0.05, render_time=0.25)
+    try:
+        job = labels(4)
+        process, _ = ctx.start(printer, make_job(job))
+
+        def l002_rendering_l003_sent() -> bool:
+            with printer.lock:
+                batch = printer.batch
+                return (batch is not None and batch.label == "L002" and time.monotonic() < batch.ready_at - 0.05
+                        and any("^FDL003^FS" in f for f in printer.formats_received))
+        check(wait_for(l002_rendering_l003_sent), f"L003 nicht während der Vorbereitung von L002 gesendet: {printer.printed}")
+        printer.power_cycle()
+        _, stderr = process.communicate(timeout=30)
+        text = stderr.decode("utf-8", errors="replace")
+        check(process.returncode == 0, f"Exitcode {process.returncode}\n{text[-2000:]}")
+        # Auch L004 zählt „zweimal leer“, während es noch vorbereitet wird – das Backend endet vor ihm.
+        wait_for(lambda: printer.idle() and len(printer.printed) >= 3, timeout=3)
+        check("L002" not in printer.printed, f"L002 wurde doch gedruckt: {printer.printed}")
+        warnings = [line for line in text.splitlines() if line.startswith("WARNING: ")]
+        check(any("nie druckend gesehen" in line and "nachzählen" in line for line in warnings),
+              f"Warnung fehlt: {warnings}")
+        check("Alle 4 Etiketten gedruckt." not in text, "Erfolg gemeldet, obwohl L002 fehlt")
+        check(collections.Counter(printer.printed) == collections.Counter(["L001", "L003", "L004"]),
+              f"gedruckt {printer.printed}")
     finally:
         printer.close()
 
@@ -1135,20 +1323,68 @@ def test_reprint_quantity_batch(ctx: Context) -> None:
         printer.close()
 
 
-def test_reprint_roll_ends_with_job(ctx: Context) -> None:
+def reprint_roll_ends_case(count: int, late: Optional[Dict[str, float]] = None) -> Callable[[Context], None]:
     """Die Rolle endet genau mit dem letzten Etikett: Das Backend wartet auf das Einlegen und druckt
-    dann die letzten 2 nach – der Auftrag endet erst danach."""
-    printer = FakeZebra(print_time=0.02, faults=[Fault(after_labels=5, kind="paper", clear_after=0.5, at_end=True)])
+    dann die letzten 2 nach – der Auftrag endet erst danach. `late`: Die erste ~HS-Antwort nach dem
+    letzten Format kommt erst, als es druckt (macOS-CI: Nachdruck L003, L004 statt L004, L005) – das
+    letzte Format wurde nie im Puffer gesehen und ist beim Fehler noch nicht bestätigt; der Drucker steht,
+    das Backend fragt weiter, bis es bestätigt ist, und merkt sich erst dann den Stand."""
+    def test(ctx: Context) -> None:
+        printer = FakeZebra(print_time=0.02, late_status=dict(late or {}), min_queries=2 if late else 0,
+                            faults=[Fault(after_labels=count, kind="paper", clear_after=0.5, at_end=True)])
+        try:
+            job = labels(count)
+            run = ctx.run(printer, make_job(job), reprint=2)
+            assert_ok(run)
+            names = [name for name, _ in job]
+            expected = names + names[-2:]
+            check(printer.printed == expected, f"Reihenfolge {printer.printed}, erwartet {expected}")
+            check(printer.idle(), "Auftrag endete vor dem Nachdruck")
+            assert_states(run, "media-empty-error")
+            check(run.duration >= 0.5, f"nicht auf das Einlegen gewartet ({run.duration:.2f} s)")
+            check("Nachdruck 2 von 2 (Etikettenende)" in run.lines("INFO"), f"Fortschritt: {run.lines('INFO')}")
+            assert_late_replies(printer, run.stderr, len(late or {}))
+        finally:
+            printer.close()
+    return test
+
+
+def test_reprint_late_reply_mid_label(ctx: Context) -> None:
+    """Papier leer mitten im 2. Etikett; die erste ~HS-Antwort nach L002 kommt erst, als L001 fertig ist
+    und L002 druckt – L002 ist das erste wartende Format, ob der Drucker wartende Formate zählt, ist noch
+    nicht belegt. Druckt noch L001 (ein Drucker, der L002 nicht zählt) oder schon L002? Offen: L001 nicht
+    nachdrucken (es könnte das unterbrochene sein), sondern warnen – nie ein falsches Etikett."""
+    printer = FakeZebra(print_time=0.06, late_status={"L002": LATE}, min_queries=2,
+                        faults=[Fault(after_labels=1, kind="paper", clear_after=0.4)])
+    try:
+        job = labels(3)
+        run = ctx.run(printer, make_job(job), reprint=1)
+        assert_ok(run)
+        check(printer.printed == ["L001", "L002", "L003"], f"Reihenfolge {printer.printed}")
+        check(not printer.lost, f"verlorene Etiketten: {printer.lost}")
+        assert_late_replies(printer, run.stderr, 1)
+        check(any("offen, ob 1 weitere(s) Etikett(en) schon fertig" in line for line in run.lines("WARNING")),
+              f"Warnung fehlt: {run.lines('WARNING')}")
+        check(not any(line.startswith("Nachdruck") for line in run.lines("INFO")), f"INFO: {run.lines('INFO')}")
+    finally:
+        printer.close()
+
+
+def test_reprint_late_reply_after_evidence(ctx: Context) -> None:
+    """Papier leer mitten im 4. Etikett; die erste ~HS-Antwort nach L004 kommt erst, als L004 druckt. Das
+    Backend hat schon gesehen, dass der Drucker wartende Formate zählt: L004 hat den Puffer verlassen, also
+    begonnen – L003 ist fertig und wird nachgedruckt (macOS-CI „printed == 3“ in der App)."""
+    printer = FakeZebra(print_time=0.06, late_status={"L004": LATE}, min_queries=2,
+                        faults=[Fault(after_labels=3, kind="paper", clear_after=0.4)])
     try:
         job = labels(5)
-        run = ctx.run(printer, make_job(job), reprint=2)
+        run = ctx.run(printer, make_job(job), reprint=1)
         assert_ok(run)
-        expected = ["L001", "L002", "L003", "L004", "L005", "L004", "L005"]
-        check(printer.printed == expected, f"Reihenfolge {printer.printed}, erwartet {expected}")
-        check(printer.idle(), "Auftrag endete vor dem Nachdruck")
-        assert_states(run, "media-empty-error")
-        check(run.duration >= 0.5, f"nicht auf das Einlegen gewartet ({run.duration:.2f} s)")
-        check("Nachdruck 2 von 2 (Etikettenende)" in run.lines("INFO"), f"Fortschritt: {run.lines('INFO')}")
+        names = [name for name, _ in job]
+        check_reprint_order(printer.printed, names[:3], "L004", ["L003"], names[4:])
+        assert_late_replies(printer, run.stderr, 1)
+        check(not run.lines("WARNING"), f"Warnung: {run.lines('WARNING')}")
+        check("Nachdruck 1 von 1 (Etikettenende)" in run.lines("INFO"), f"Fortschritt: {run.lines('INFO')}")
     finally:
         printer.close()
 
@@ -1365,11 +1601,19 @@ TESTS: List[Tuple[str, Callable[[Context], None], bool]] = [
     ("pause", fault_case("pause", "other-warning", "Drucker pausiert"), False),
     ("programmed_pause_every_10", test_programmed_pause, True),
     ("programmed_pause_per_label_formats", test_programmed_pause_per_label_formats, False),
+    ("programmed_pause_per_label_late_replies", test_programmed_pause_per_label_late_replies, False),
     ("programmed_pause_reprint", test_programmed_pause_reprint, True),
     ("programmed_pause_power_cycle", test_programmed_pause_power_cycle, True),
     ("cut_held_reprint", test_cut_held_reprint, False),
     ("continuous_tear_off", continuous_tear_off_case(False), False),
     ("continuous_tear_off_render", continuous_tear_off_case(True), False),
+    ("continuous_tear_off_late_replies", continuous_tear_off_case(False, {"L012": LATE, "L013": LATE}), False),
+    ("count_lag", test_count_lag, False),
+    ("count_lag_reprint", test_count_lag_reprint, False),
+    ("not_counted_reprint_first_label", not_counted_reprint_case(0, 1), False),
+    ("not_counted_reprint_third_label", not_counted_reprint_case(2, 2), False),
+    ("continuous_tear_off_render_late_replies", continuous_tear_off_case(True, {"L012": LATE, "L020": LATE}), False),
+    ("continuous_tear_off_late_first_pair", continuous_tear_off_case(False, {"L002": LATE}, (2, 25)), False),
     ("continuous_with_clock_formats", test_continuous_with_clock_formats, False),
     ("lookahead_off", test_lookahead_off, False),
     ("reprint_after_waiting_format", reprint_after_waiting_format_case(False), False),
@@ -1404,6 +1648,9 @@ TESTS: List[Tuple[str, Callable[[Context], None], bool]] = [
     ("net_drop_during_fault_quantity", net_drop_case(6), False),
     ("power_cycle_while_printing", test_power_cycle_while_printing, True),
     ("power_cycle_after_prefix_change", test_power_cycle_after_prefix_change, False),
+    ("restart_after_idle_confirmed", test_restart_after_idle_confirmed, False),
+    ("not_counted_restart_first_pair", not_counted_restart_case(1), False),
+    ("not_counted_restart_second_pair", not_counted_restart_case(3), False),
     ("no_marker_support", test_no_marker_support, False),
     ("cancel_before_prologue", test_cancel_before_prologue, True),
     ("stream_drop_fails", test_stream_drop_fails, False),
@@ -1423,7 +1670,11 @@ TESTS: List[Tuple[str, Callable[[Context], None], bool]] = [
     ("reprint_ribbon_out", reprint_case(2, 3, ["L002", "L003"], kind="ribbon", cause="Farbbandende"), True),
     ("reprint_transient_media_error", reprint_case(1, 3, ["L003"], kind="media", clear_after=0.12), True),
     ("reprint_quantity_batch", test_reprint_quantity_batch, True),
-    ("reprint_roll_ends_with_job", test_reprint_roll_ends_with_job, True),
+    ("reprint_roll_ends_with_job", reprint_roll_ends_case(5), True),
+    ("reprint_roll_ends_with_job_late_reply", reprint_roll_ends_case(5, {"L005": LATE}), False),
+    ("reprint_roll_ends_late_first_pair", reprint_roll_ends_case(2, {"L002": LATE}), False),
+    ("reprint_late_reply_mid_label", test_reprint_late_reply_mid_label, False),
+    ("reprint_late_reply_after_evidence", test_reprint_late_reply_after_evidence, False),
     ("reprint_cancel_during_fault", test_reprint_cancel_during_fault, False),
     ("reprint_not_after_head_open", test_reprint_not_after_head_open, False),
     ("reprint_once_per_fault_with_power_cycle", test_reprint_once_per_fault_with_power_cycle, False),
