@@ -76,6 +76,10 @@ FAST_ENV = {
     "LW_BACKEND_RECONNECT_MAX_MS": "200",
     "LW_BACKEND_CONNECT_TIMEOUT_MS": "1000",
     "LW_BACKEND_CANCEL_DELAY_MS": "50",
+    # Ein Backend, dessen Testdrucker schon geschlossen ist, gibt nach höchstens ~20 s auf, statt endlos neu
+    # zu verbinden: Bekäme ein späterer Testdrucker denselben Port, schickte es ihm seine eigenen Formate
+    # (gleicher Merker, gleiche Namen L00x) – das sah aus wie doppelt gedruckte Etiketten.
+    "LW_BACKEND_RECONNECT_LIMIT": "100",
 }
 
 
@@ -123,6 +127,20 @@ class Context:
         self.quick = quick
         # Druckjournal aller Läufe (eigene Fälle setzen LW_JOURNAL_DIR selbst).
         self.journal = tempfile.mkdtemp(prefix="lwbackend-journal-")
+        # Alle gestarteten Backends: nach jedem Fall beendet (reap), auch wenn ein check() zwischen start()
+        # und communicate() scheitert – sonst liefe es weiter und verbände sich mit späteren Testdruckern.
+        self.processes: List[subprocess.Popen] = []
+
+    def reap(self) -> None:
+        """Beendet Backends, die nach einem Fall noch laufen."""
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+                try:
+                    process.communicate(timeout=10)
+                except (subprocess.TimeoutExpired, ValueError, OSError):
+                    pass
+        self.processes.clear()
 
     def start(self, printer: FakeZebra, data: bytes, options: str = "", uri_suffix: str = "",
               file_copies: Optional[int] = None, env: Optional[Dict[str, str]] = None,
@@ -151,6 +169,7 @@ class Context:
                                    executable=None if self.wrapper else self.backend,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=environment)
+        self.processes.append(process)
         if file_copies is None:
             process.stdin.write(data)
         if not keep_stdin:
@@ -183,7 +202,8 @@ def assert_exactly_once(printer: FakeZebra, expected: Sequence[Tuple[str, int]],
     missing = {k: want[k] - counts[k] for k in want if counts[k] < want[k]}
     extra = {k: counts[k] - want[k] for k in counts if counts[k] > want[k]}
     check(not missing and not extra,
-          f"Etiketten nicht genau einmal gedruckt – fehlend {missing}, doppelt {extra}, verloren {printer.lost}")
+          f"Etiketten nicht genau einmal gedruckt – fehlend {missing}, doppelt {extra}, verloren {printer.lost}, "
+          f"{printer.connections} Verbindung(en)")
 
 
 def wait_until_printed(printer: FakeZebra, count: int, timeout: float = 5) -> None:
@@ -356,9 +376,10 @@ def test_cancel(ctx: Context) -> None:
         process.send_signal(signal.SIGTERM)
         _, stderr = process.communicate(timeout=10)
         check(process.returncode == 0, f"Exitcode {process.returncode} nach Abbruch")
-        time.sleep(0.2)
-        check("JA" in printer.control_commands, "~JA nach dem Abbruch nicht gesendet")
-        check(printer.idle(), "Druckerpuffer nach ~JA nicht leer")
+        # Auf das Bearbeiten von ~JA warten statt fester Zeit: Das Backend sendet es sofort (auch mit offener
+        # ~HS-Abfrage), ein Drucker, der die Abfrage davor langsam bearbeitet, liest es aber erst danach.
+        check(wait_for(lambda: "JA" in printer.control_commands, timeout=2), "~JA nach dem Abbruch nicht gesendet")
+        check(wait_for(printer.idle, timeout=2), "Druckerpuffer nach ~JA nicht leer")
         check(len(printer.printed) < 40, "Abbruch hat nichts bewirkt")
         after_cancel = len(printer.printed)
         time.sleep(0.3)
@@ -383,8 +404,8 @@ def test_cancel_while_paper_out(ctx: Context) -> None:
         check(process.returncode == 0, f"Exitcode {process.returncode}")
         check("STATE: +media-empty-error" in text and "STATE: -media-empty-error" in text,
               "Fehlerzustand beim Abbruch nicht zurückgesetzt")
-        time.sleep(0.1)
-        check("JA" in printer.control_commands and printer.idle(), "Druckerpuffer nicht geleert")
+        check(wait_for(lambda: "JA" in printer.control_commands and printer.idle(), timeout=2),
+              "Druckerpuffer nicht geleert")
     finally:
         printer.close()
 
@@ -1033,6 +1054,9 @@ def test_download_is_streamed(ctx: Context) -> None:
         data = make_job(job) + b"~DYE:LOGO.PNG,B,P,%d,0," % len(payload) + payload + make_job([("Z", 1)], prologue=False)
         run = ctx.run(printer, data)
         assert_ok(run)
+        # Ab dem Download geht der Rest am Stück (wie socket://): Das Backend endet nach dem Senden, der
+        # Testdrucker liest die letzten Bytes evtl. erst danach (unter Last) – auf das letzte Format warten.
+        wait_for(lambda: b"^FDZ^FS" in bytes(printer.received), timeout=5)
         received = bytes(printer.received)
         start = received.find(b"~DYE:LOGO.PNG")
         check(start > 0, "Download nicht gesendet")
@@ -1631,8 +1655,12 @@ def test_journal_cancelled_and_commands(ctx: Context) -> None:
         run = ctx.run(printer, b"~JC\n", env={"LW_JOURNAL_DIR": root})
         assert_ok(run)
         check(journal_entries(root) == [], "Eintrag für einen reinen Befehlsauftrag")
+        # Testhalt nach 2 Etiketten; abbrechen erst, wenn das Backend den Stand ausgewertet hat (ab zwei
+        # Abfragen im Halt). Gezählt werden nur durch eine ~HS-Antwort bestätigte Etiketten – ohne Halt hinge
+        # das Ergebnis davon ab, ob die Antwort nach dem zweiten Etikett vor dem Abbruch schon da war.
+        printer.hold(2)
         process, _ = ctx.start(printer, make_job(labels(30)), env={"LW_JOURNAL_DIR": root})
-        check(wait_for(lambda: len(printer.printed) >= 2), "Druck nicht begonnen")
+        check(wait_for(lambda: printer.held_status_queries >= 2), "Druck nicht begonnen")
         process.send_signal(signal.SIGTERM)
         process.communicate(timeout=10)
         entries = journal_entries(root)
@@ -1640,7 +1668,8 @@ def test_journal_cancelled_and_commands(ctx: Context) -> None:
         with open(os.path.join(entries[0], "meta.json"), encoding="utf-8") as f:
             meta = json.load(f)
         check(meta["status"] == "cancelled", f"Status {meta['status']}")
-        check(1 <= meta["printed"] < 30, f"printed {meta['printed']}")
+        # Höchstens die zwei gedruckten; ^PQ1-Formate: „Rest 1“ kann noch L002 oder schon L003 sein.
+        check(1 <= meta["printed"] <= 2, f"printed {meta['printed']}")
     finally:
         printer.close()
         shutil.rmtree(root, ignore_errors=True)
@@ -1845,6 +1874,8 @@ def main() -> int:
         except Failure as error:
             failures += 1
             print(f"FAIL  {name}: {error}")
+        finally:
+            ctx.reap()
     shutil.rmtree(ctx.journal, ignore_errors=True)
     print(f"{count} Backend-Fälle, {failures} Fehler")
     return 0 if failures == 0 else 1

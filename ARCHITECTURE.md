@@ -2263,6 +2263,18 @@ Neustart mitten in einer Menge ohne Fehler (Rest erneut), Neustart nach `^CC`/`~
 `^HW` (WARNING statt Wiederholung), `~JA` im Kopf (Pause `lwCancelDelay`, `^JZY` danach und wirksam),
 Abbruch mitten im Senden am Stück (Fehler, keine zweite Verbindung) und einen langsamen Filter (erstes
 Etikett vor dem Auftragsende gedruckt, „Etikett 1“, später „Etikett 4 von 4“).
+Robust gegen eine um 100–300 ms verspätete `~HS`-Antwort (Prüfung: Lesethread des Testdruckers nach einem
+Format angehalten, alle Fälle): Abbruchfälle warten auf das Bearbeiten von `~JA` statt einer festen Zeit
+(das Backend sendet `~JA` sofort, auch mit offener Abfrage); `journal_cancelled_and_commands` bricht im
+Testhalt (`hold(2)`, ab zwei Abfragen im Halt) ab und erwartet 1–2 – die Zahl im Journal eines
+abgebrochenen Auftrags zählt nur durch eine `~HS`-Antwort bestätigte Etiketten (Untergrenze, bis zu zwei
+Formate des Vorauslaufs zu wenig; nie doppelt oder verloren); `download_is_streamed` wartet, bis das letzte
+Format beim Testdrucker angekommen ist (nach einem Download geht der Rest am Stück, das Backend endet nach dem
+Senden – unter Last las der Testdrucker die letzten Bytes erst nach der Prüfung). Jedes gestartete Backend wird nach seinem Fall
+beendet, und die Tests setzen `LW_BACKEND_RECONNECT_LIMIT=100`: Ein übrig gebliebenes Backend verband sich
+sonst endlos neu und konnte einem späteren Testdrucker auf demselben Port eigene Formate schicken (sah aus
+wie doppelt gedruckte Etiketten; kein Gegenstück am echten Drucker: CUPS führt Aufträge einer Warteschlange
+nacheinander aus, und eine verspätete Antwort allein führt nie zum erneuten Senden).
 
 **Warteschlangen:** LabelWerk-Warteschlangen eines Netzwerkdruckers (Assistent, „Treiber“, übernommene,
 Etikettentypen, `lwctl install`) erhalten `labelwerk://host:port`, sofern „Bei Papier- oder Farbbandende
